@@ -1,0 +1,308 @@
+# muse-notify-relay
+
+[English](./README.md) | [日本語](./README.ja.md)
+
+T3 Code などのコーディングエージェント実行レーン（Codex / Claude / Antigravity / OpenCode 等）が **完了・停止・失敗** したことを独立照合したうえで、[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) 経由で Muse の専用サイドチャットへプッシュ通知する、macOS 向けの単体リレーツールです。
+
+---
+
+## 解決する問題（なぜ作ったか）
+
+**「Muse → Codex（等の実行レーン）へ作業を投げることはできるのに、逆向きの通知経路がないため、終わったタスクを放置しがちになる」** —— この非対称性を埋めるのが `muse-notify-relay` の目的です。
+
+エージェントへ依頼を出したあと、完了・停止・失敗を Muse 側へ自動で戻す仕組みがないと、人間が手動で見に行くまで完了済みタスクが放置されてしまいます。本ツールは、**「レーン終了 → 公開 `t3` CLI と成果物の独立照合 → Muse Gadget SDK 経由で Muse へ定型プッシュ通知」** という逆向きの安全な戻り経路を提供します。
+
+```mermaid
+flowchart LR
+    subgraph Before["導入前：片方向しかなく、終わったタスクが放置されがち"]
+        direction LR
+        M1["Muse アシスタント"] -->|"1. 作業を発注"| L1["実行レーン (Codex / Claude / T3)"]
+        L1 -.->|"完了通知が戻らない"| X1["終わったタスクが放置される"]
+    end
+
+    subgraph After["muse-notify-relay 導入後：独立照合つきの逆向き通知"]
+        direction LR
+        M2["Muse アシスタント"] -->|"1. 作業を発注"| L2["実行レーン"]
+        L2 -->|"2. 完了候補を提出 (キーなし)"| R2["muse-notify-relay (t3＋成果物を独立照合)"]
+        R2 -->|"3. WSS 経由で定型通知を送信"| M2
+    end
+```
+
+- **clone してすぐ使える同梱構成**：レーン用スキル（`skills/lane-completion-notify`）、発注・待機ラッパー、macOS Keychain ヘルパー、CoreBluetooth ペアリング補助、LaunchAgent 導入スクリプト、設定・環境変数サンプルをすべて同梱しています。利用者が別途用意するのは **Muse Gadget SDK トークンの発行** と **初回 BLE ペアリング** だけです。
+- **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物の照合を通過したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` の定型文で固定サイドチャットへ送信します。
+- **BLE は初回登録のみ、通常は WSS で Muse VM へ直結**：初回ペアリングが終わると BLE 待受は終了し、以降は Mac 上の常駐サービスがインターネット経由（WSS 上の Noise 接続）で Muse VM へ直接接続します。ペアリングに使った端末を Mac の近くに置き続ける必要はなく、Mac が稼働・オンラインであれば外出先でも Muse VM 側へ届く設計です（※実機での外出到達・プッシュ検証は未実施。詳細は「[検証状況・未検証事項](#検証状況未検証事項)」を参照）。
+
+---
+
+## 仕組み（アーキテクチャと通信の流れ）
+
+### 1. 初回登録（1 回のみ・BLE）
+
+```mermaid
+flowchart LR
+    MAC["Mac: MuseBLEPair.app / src/pair.py"] <-->|"CoreBluetooth GATT (初回登録のみ)"| APP["iPhone / iPad の Muse アプリ"]
+    APP -->|"資格情報を保存"| STATE["~/.muse-relay/state/pairing.json (0700)"]
+    STATE -.->|"BLE 待受を終了し WSS 直結へ切替"| DONE["通常運用の準備完了"]
+```
+
+### 2. 通常運用（Mac → 外向き WSS → Muse VM）
+
+```mermaid
+flowchart TD
+    LANE["T3 実行レーン (Codex / Claude / Antigravity / OpenCode)"]
+    LANE -->|"1. PROGRESS.md 確定 + lane-notify submit (メタデータのみ)"| VERIFY
+
+    subgraph RELAY["独立照合レイヤー (src/notify_relay.py / t3-dispatch-watch)"]
+        VERIFY["公開 t3 thread show --json と PROGRESS.md / 成果物を照合"]
+        DEDUP["(taskId, runId, terminalStatus, revision) で重複排除・再送制御"]
+        VERIFY --> DEDUP
+    end
+
+    DEDUP -->|"2. 検証済み eventRefId と区分のみ"| SOCK["~/.muse-relay/notify-relay.sock (0600)"]
+
+    subgraph DAEMON["常駐サービス (LaunchAgent: local.muse-notify-relay)"]
+        KC["MuseRelayKeychainHelper.app (署名済み Swift / 自己専用 ACL)"]
+        SVC["src/service.py (HealthOnlyExecutor: system.run / file.* 全遮断)"]
+        KC -->|"匿名パイプ FD でトークン渡し (環境変数は即消去)"| SVC
+        SOCK --> SVC
+    end
+
+    SVC -->|"3. 外向き WSS / Noise (BLE 不要) で固定サイドチャットへ送信"| VM["Muse VM (専用サイドチャット)"]
+    VM -->|"4. 受信側が t3-lane-relay show eventRefId で証跡確認"| SYNC["元依頼先への報告・外出先を含む Muse クライアントへ同期"]
+```
+
+---
+
+## 同梱物
+
+| コンポーネント | パス | 役割 |
+|---|---|---|
+| 統合 CLI | [`bin/muse-relay`](./bin/muse-relay) | `setup` / `status` / `token` / `pair` / `test-ble` / `verify` / `install` / `uninstall` 等 |
+| レーン専用 CLI | [`bin/lane-notify`](./bin/lane-notify) | 実行レーンに公開する `submit` 専用インターフェース |
+| 照合・復旧 CLI | [`bin/t3-lane-relay`](./bin/t3-lane-relay) | `show` / `list-pending` / `reconcile` / `mark-inspected` / `confirm-undelivered` |
+| 発注・待機ラッパー | [`bin/t3-dispatch-watch`](./bin/t3-dispatch-watch) | 公開 `t3` CLI での発注＋ラン終了まで見守る単発デタッチウォッチャー |
+| レーン共通スキル | [`skills/lane-completion-notify/SKILL.md`](./skills/lane-completion-notify/SKILL.md) | 完了・停止・失敗時の `PROGRESS.md` 確定→`lane-notify submit` 手順 |
+| Keychain ヘルパー | [`swift/MuseRelayKeychainHelper.swift`](./swift/MuseRelayKeychainHelper.swift) | 自己専用 ACL 付き Keychain 保管＆匿名パイプ FD 起動（値ダンプ系コマンドなし） |
+| BLE ペアリング補助 | [`swift/MuseBLEBridge.swift`](./swift/MuseBLEBridge.swift) | macOS CoreBluetooth GATT ペリフェラル実装（初回登録用） |
+| 導入・常駐スクリプト | [`scripts/install.sh`](./scripts/install.sh), [`scripts/install-launchd.sh`](./scripts/install-launchd.sh), [`scripts/uninstall-launchd.sh`](./scripts/uninstall-launchd.sh) | `.venv` 構築、Swift アプリビルド、CLI／スキルリンク、LaunchAgent 登録・解除 |
+| 設定・env サンプル | [`config.example.json`](./config.example.json), [`examples/muse.env.example`](./examples/muse.env.example) | 非秘密設定の既定値と任意環境変数上書きのテンプレート |
+
+---
+
+## 前提条件
+
+- **macOS**（Apple Silicon / Intel、Bluetooth LE・Keychain・`launchd` 利用。`xcode-select --install` で `swiftc` が使えること）
+- **Node.js 22 以上**（外部 npm 依存ゼロ、標準ライブラリのみ使用）
+- **`uv`**（[Astral uv](https://docs.astral.sh/uv/)、`meta/muse-gadget-sdk` 用の `.venv` 構築に使用）
+- **T3 Code（公開 `t3` CLI）**（`PATH` に通っているか、`T3_BIN` または `notifyRelay.t3Bin` で指定）
+- **Muse アカウント** と **Muse Gadget SDK トークン**（`mgst_...`、48 文字）
+- **初回ペアリング用の Muse アプリ端末**（iPhone 等。公式 SDK 手順は iOS / Android 対応。iPad 版での動作は未検証）
+
+---
+
+## クイックスタート
+
+### 1. リポジトリを取得
+
+```bash
+git clone https://github.com/nyanko3141592/muse-notify-relay.git
+cd muse-notify-relay
+```
+
+### 2. インストール＋初回セットアップ（まとめて実行する場合）
+
+```bash
+bash scripts/install.sh --setup
+```
+
+または、インストールと対話セットアップを分けて実行することもできます：
+
+```bash
+# 2a. インストール（.venv 構築・Swift アプリビルド・CLI/スキルリンク・LaunchAgent 起動）
+bash scripts/install.sh
+
+# ~/.local/bin が PATH に未登録の場合は追加（または ./bin/muse-relay を使用）
+export PATH="$HOME/.local/bin:$PATH"
+
+# 2b. 初回セットアップ（トークン登録 → LaunchAgent 反映 → BLE ペアリング → 疎通検証）
+muse-relay setup
+```
+
+> 通知先の専用サイドチャット ID を初回から指定したい場合（既定は `t3-lane-notify`、`~/.muse-relay/config.json` に永続保存）：
+> ```bash
+> muse-relay setup --notify-session "<side-chat-session-id>"
+> ```
+> ペアリングのみ先に行い、テスト送信を行わない場合：
+> ```bash
+> muse-relay setup --skip-verify
+> ```
+
+### 3. 対話セットアップ中に行う 2 つのユーザー操作
+
+1. **SDK トークンの登録（1 回のみ）**
+   - `https://gadgets.muse.ai/settings/sdk-tokens` で `mgst_...` トークンを発行し、非表示プロンプトへ貼り付けます。
+   - 既定で macOS Keychain（`local.muse-notify-relay.sdk-token`、自己専用 ACL）へ永続保存されます。既に登録済みなら自動スキップされます。
+2. **初回 BLE ペアリング（1 回のみ）**
+   - macOS の Bluetooth 許可ダイアログ（`MuseBLEPair`）が出たら **許可** をクリックします（出ない場合は *システム設定 > プライバシーとセキュリティ > Bluetooth* で `MuseBLEPair` を有効化）。
+   - Muse アプリで **設定 (Settings) > デバイス (Devices) > デベロッパーモード (Developer mode) > コミュニティデバイスを許可 (Allow community devices) → デバイスを追加 (Add Device)** を開き、Mac 側に表示された `MuseGadgetXXXXXX` を選択します。
+   - Wi-Fi 選択画面が出た場合は **`macOS-Network`** を選択します。
+   - ペアリング完了と同時に BLE 待受が終了し、LaunchAgent が再読込されて Muse VM へ WSS 接続します。
+
+### 4. 動作確認
+
+```bash
+# 稼働状態・Keychain トークン・ペアリング・接続状態を確認
+muse-relay status
+
+# ペアリング前でも実行できる 7 項目の前段チェック
+muse-relay verify
+
+# ペアリング完了後のライブ疎通チェック（隔離一時台帳で定型通知を 1 件送信・重複抑止・reconcile を確認）
+muse-relay verify --live
+```
+
+---
+
+## 日常の使い方
+
+### 1. オーケストレーター側：発注＋単発ウォッチャー起動
+
+```bash
+t3-dispatch-watch start \
+  --task-id "task-001" \
+  --project "/path/to/workspace" \
+  --prompt "実装内容..." \
+  --provider "claudeAgent" \
+  --origin "main" \
+  --revision "r1"
+```
+
+- 既存スレッドへの追加発注は `t3-dispatch-watch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."` を使用します。
+- ウォッチャーは対象ランの終了（または新版への置き換え）と同時に終了し、常時グローバルポーリングは行いません。
+
+### 2. 実行レーン側：完了・停止・失敗の候補提出
+
+インストール時にエージェントのスキルディレクトリへリンクされた [`skills/lane-completion-notify/SKILL.md`](./skills/lane-completion-notify/SKILL.md) に従い、`PROGRESS.md` を確定したあとで 1 回だけ実行します。
+
+```bash
+lane-notify submit \
+  --task-id "task-001" \
+  --thread-id "mcp:..." \
+  --run-id "run:..." \
+  --status completed \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/REPORT.md" \
+  --revision "r1"
+```
+
+### 3. 受信側（Muse アシスタント）：検証済み証跡の照会と検収
+
+固定サイドチャットに `[MUSE-RELAY-EVENT] ref=evt-... status=完了` が届いたら、参照 ID で証跡を確認し検収を記録します。
+
+```bash
+t3-lane-relay show evt-20261225...
+t3-lane-relay mark-inspected evt-20261225... --note "verified"
+```
+
+### 4. 定期監視（Watchdog）による取りこぼし回収
+
+```bash
+# 未完了ランの再照合と期限到来・上限未満イベントの再送
+t3-lane-relay reconcile
+
+# 状態を変更せず点検のみ行う
+t3-lane-relay reconcile --dry-run
+```
+
+> 再送回数上限に達したイベント（`pending_watchdog_recovery`）や応答タイムアウトによる受理不明イベント（`send_unknown`）は自動再送されません。`t3-lane-relay list-pending` で一覧を確認し、`send_unknown` が履歴に未着と確認できた場合のみ `t3-lane-relay confirm-undelivered <eventRefId>` で 1 回だけ再送を許可します。
+
+---
+
+## 設定リファレンス
+
+設定ファイルはリポジトリ外の `~/.muse-relay/config.json` に置くと、再インストールや再起動でも保持されます。読み込み・マージ優先順位は次のとおりです：
+
+1. [`config.example.json`](./config.example.json)（既定値）
+2. `~/.muse-relay/config.json`（永続ユーザー設定・推奨）
+3. `config.local.json`（任意のリポジトリ内ローカル上書き・`.gitignore` 対象）
+4. `MUSE_RELAY_CONFIG` で指定した JSON ファイル
+5. 下表の環境変数
+
+| 設定キー | 環境変数 | 既定値 | 説明 |
+|---|---|---|---|
+| `displayName` | `MUSE_RELAY_DISPLAY_NAME` | `MuseRelay-Mac` | Muse 側へ表示するホスト名 |
+| `stateDir` | `MUSE_RELAY_STATE_DIR` | `~/.muse-relay/state` | `identity.json` / `pairing.json` 保管先（`0700`） |
+| `socketPath` | `MUSE_RELAY_SOCKET` | `~/.muse-relay/notify-relay.sock` | 限定通知中継用 Unix ソケット（`0600`） |
+| `ledgerPath` | `MUSE_RELAY_LEDGER` | `~/.muse-relay/relay-ledger.json` | 発注・重複排除台帳（`0600`、`flock` 保護） |
+| `logsDir` | `MUSE_RELAY_LOGS_DIR` | `~/.muse-relay/logs` | LaunchAgent・ウォッチャーログ出力先（`0700`） |
+| `keychainService` | `MUSE_RELAY_KEYCHAIN_SERVICE` | `local.muse-notify-relay.sdk-token` | macOS Keychain サービス名（既定のトークン保管先） |
+| `sdkTokenEnvFile` | `MUSE_RELAY_ENV_FILE` | `""`（無効） | 任意オプトイン `0600` env ファイルのパス |
+| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `t3-lane-notify` | 通知専用の固定サイドチャット ID（空なら送信拒否） |
+| `notifyRelay.t3Bin` | `T3_BIN` | `t3` | 公開 `t3` CLI のパス |
+| `notifyRelay.maxRetryAttempts` | — | `3` | 初回を含む送信試行の上限回数 |
+| `notifyRelay.retryBaseSec` | — | `5` | 指数バックオフの基準秒数（5s → 10s） |
+| `notifyRelay.watchMaxSec` | — | `14400` | 単発ウォッチャーの最大待機秒数（4 時間） |
+| — | `MUSE_RELAY_CODESIGN_IDENTITY` | 自動検出 (`Apple Development`) | Swift 補助アプリ署名用証明書 ID（未検出時は ad-hoc 署名） |
+| — | `MUSE_RELAY_LAUNCHD_LABEL` | `local.muse-notify-relay` | LaunchAgent ラベル |
+
+### SDK トークンの解決優先順位（Keychain 既定＋任意上書き）
+
+**既定の保管先は macOS Keychain（`local.muse-notify-relay.sdk-token`）** です。テスト等で一時的に差し替えたい場合のみ、以下の優先順位で上書きできます（どの経路から読んだ場合も、起動時に匿名パイプ FD でのみサービスへ渡し、環境変数は即座に消去します）：
+
+1. 環境変数 `MUSE_RELAY_SDK_TOKEN`（または `MUSEGADGET_SDK_TOKEN`）
+2. 明示指定した `0600` の通常ファイル `MUSE_RELAY_ENV_FILE`（または `sdkTokenEnvFile`、テンプレートは [`examples/muse.env.example`](./examples/muse.env.example)）
+3. **既定：macOS Keychain**（`muse-relay setup` / `muse-relay token` で登録）
+
+---
+
+## セキュリティ設計
+
+- **キーの Keychain 集中管理・レーン非配布**：SDK トークンは署名済み `MuseRelayKeychainHelper.app` が自己専用 `SecAccess` ACL 付きで macOS Keychain に保管し、サービス起動時のみ匿名パイプ FD（`--sdk-token-fd`）で渡して環境変数を消去します。値を取り出すコマンド（`get` / `dump` / `export`）は実装しておらず、実行レーン（`lane-notify` やスキル）には一切の認証情報を渡しません。
+- **旧平文トークンの安全移行**：万一 `stateDir/sdk_token` が残っている場合は、Keychain への書き込みと `SecItemCopyMatching` による読戻し一致を確認した後にのみ旧ファイルを削除します。
+- **任意本文・任意宛先の遮断**：`notify-relay.sock`（`0600`）は `send_verified_event`（`eventRefId`・`category`・`dedupKey` の厳格バリデーション）と状態照会のみを受け付けます。任意メッセージ本文、`session_id` 上書き、`subscribe_chat` などは拒否し、宛先未設定時は fail-closed で送信を遮断します。
+- **リモート実行コマンドの全遮断**：`HealthOnlyExecutor` により、Muse Gadget SDK 側の `system.run` / `file.read` / `file.write` をすべて無効化し、読み取り専用の `device.health` のみを公開します。
+- **同一 OS ユーザー実行時の制約**：通常運用（`LaunchAgent`）はログインユーザー権限で動作するため、同一 UID 上で自由なシェルを持つ他プロセスから POSIX 権限（`0600`/`0700`）だけで `~/.muse-relay/state/pairing.json` 等への直接アクセスを完全に遮断することは OS 仕様上できません。厳格なプロセス隔離が必要な場合は、専用サービスアカウントと `/Library/LaunchDaemons/` へ分離し、`notify-relay.sock` のみ限定グループ権限（`0660`）で公開してください。
+
+---
+
+## 検証状況・未検証事項
+
+誇張を避けるため、自動テスト済みの範囲と実機未検証の範囲を明記します。
+
+### 自動テスト・前段チェックで検証済み
+- 署名済み `MuseRelayKeychainHelper.app` の Keychain 自己専用 ACL、読戻し検証、旧平文の安全移行、再ビルド時の ACL 維持、任意 env 上書き、`0644` env ファイル拒否
+- 実 OS プロセスでの `exec-service` 起動（`--sdk-token-fd` 受け渡し、`ps`・ログ・ステータスへのトークン非漏出）
+- `HealthOnlyExecutor` による `system.run` / `file.read` / `file.write` 遮断と、`notify-relay.sock` の任意本文・宛先上書き拒否および fail-closed 挙動
+- `t3 thread show --json` とローカル成果物の独立照合、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、回数上限付き再送、`reconcile --dry-run`
+- 隔離新規ホーム環境での `install.sh` / `setup --dry-run`、模擬ペアリング完了からの `--wait-for-pairing` → `--live` 自動検証、および `audit:dist` 配布監査
+
+### 未検証（手順 4 の実機検証は未実施）
+- 実機での初回 BLE ペアリング完了から Muse VM 接続（`connected: true`）までの通し確認
+- 実機接続後の専用サイドチャットへの定型通知到達、Muse アシスタントの自動起動、および元の依頼先チャットへの報告到達
+- ペアリング端末を自宅に置いたまま／スリープ・電源オフにした状態での外出先（携帯回線・Bluetooth オフ・画面ロック中）の受信・プッシュ通知到達・端末間同期
+- 長時間放置後やネットワーク断復帰後の自動再接続挙動（なお現行仕様では、接続復帰を契機に未送信分を一括即時再送する処理はなく、単発ウォッチャーの再試行または定期 `reconcile` による回収となります）
+- iPad 版 Muse アプリでの初回登録 UI・Developer mode 対応・再起動後の許可保持
+
+---
+
+## テスト・配布前監査
+
+```bash
+# 全自動テスト（Keychain・実プロセス・隔離・独立照合・新規環境・模擬 Step4）
+npm test
+
+# 前段チェック（ペアリング前でも実行可能）
+npm run verify
+
+# 配布前プライバシー・秘密情報・ローカル状態除外監査
+npm run audit:dist
+```
+
+---
+
+## ライセンスと配布ポリシー
+
+- **本リポジトリ**：**Apache License 2.0**（[`LICENSE`](./LICENSE)）
+- **依存 SDK**：[`meta/muse-gadget-sdk`](https://github.com/meta/muse-gadget-sdk)（Apache License 2.0）
+- **配布ポリシー**：本リポジトリが配布するのはローカル実行用のアダプタコード・スキル・ドキュメントのみです。SDK トークン、ペアリング済み状態（`pairing.json` 等）、およびホスト型クラウド中継サービスは一切配布しません。各利用者は自身のローカル環境で、自身の Muse アカウントおよび SDK トークンを用いて利用してください。
+- **SDK 利用規約**：Muse Gadget SDK トークンの利用には Meta の [Gadget SDK Token Terms of Use](https://gadgets.muse.ai/sdk-terms)（個人・非商用利用前提等）が適用されます。ソースコードの Apache-2.0 ライセンスだけでなく、SDK 利用規約もあわせて確認してください。
