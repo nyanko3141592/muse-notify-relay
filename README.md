@@ -11,21 +11,13 @@ A standalone macOS relay that turns [Meta's Muse Gadget SDK](https://github.com/
 You can already dispatch coding tasks **from Muse to execution lanes** (such as Codex or Claude via T3 Code).
 However, there is **no built-in return notification path** when a lane finishes, stops for input, or fails. As a result, finished tasks often sit unnoticed until you manually check back.
 
-```mermaid
-flowchart LR
-    subgraph Before["Before: One-way dispatch (finished tasks sit unnoticed)"]
-        direction LR
-        M1["Muse Assistant"] -->|"1. Dispatch task"| L1["Coding Agent Lane (Codex / Claude / T3)"]
-        L1 -.->|"No return notification"| X1["Finished task sits idle"]
-    end
-
-    subgraph After["With muse-notify-relay: Verified return path"]
-        direction LR
-        M2["Muse Assistant"] -->|"1. Dispatch task"| L2["Coding Agent Lane"]
-        L2 -->|"2. Submit candidate (no keys)"| R2["muse-notify-relay (independent t3 + artifact check)"]
-        R2 -->|"3. Fixed-template push over WSS"| M2
-    end
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/problem-solution-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/problem-solution-en-light.svg" />
+    <img alt="Before and after comparison: one-way dispatch leaves finished tasks sitting idle vs. muse-notify-relay closing the loop with independent verification and fixed-template WSS push" src="./docs/assets/problem-solution-en-light.svg" width="100%" />
+  </picture>
+</p>
 
 `muse-notify-relay` fills that missing return direction safely:
 
@@ -39,38 +31,23 @@ flowchart LR
 
 ### 1. Initial Registration (One-Time BLE)
 
-```mermaid
-flowchart LR
-    MAC["Mac: MuseBLEPair.app / src/pair.py"] <-->|"CoreBluetooth GATT (one-time pairing)"| APP["iPhone / iPad Muse App"]
-    APP -->|"Credentials saved"| STATE["~/.muse-relay/state/pairing.json (0700)"]
-    STATE -.->|"BLE stops; Mac connects directly via WSS"| DONE["Ready for normal operation"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/initial-ble-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/initial-ble-en-light.svg" />
+    <img alt="Initial registration flow: one-time CoreBluetooth GATT pairing between Mac and Muse mobile app saves pairing.json locally, then BLE stops and LaunchAgent connects via outbound WSS" src="./docs/assets/initial-ble-en-light.svg" width="100%" />
+  </picture>
+</p>
 
 ### 2. Normal Operation (Mac → Outbound WSS → Muse VM)
 
-```mermaid
-flowchart TD
-    LANE["T3 Execution Lane (Codex / Claude / Antigravity / OpenCode)"]
-    LANE -->|"1. Finalize PROGRESS.md + lane-notify submit (metadata only)"| VERIFY
-
-    subgraph RELAY["Local Verification Layer (src/notify_relay.py / t3-dispatch-watch)"]
-        VERIFY["Query public t3 thread show --json + check PROGRESS.md & artifacts"]
-        DEDUP["Deduplicate by (taskId, runId, terminalStatus, revision) + bounded retries"]
-        VERIFY --> DEDUP
-    end
-
-    DEDUP -->|"2. Verified eventRefId + category only"| SOCK["~/.muse-relay/notify-relay.sock (0600)"]
-
-    subgraph DAEMON["Resident Service (LaunchAgent: local.muse-notify-relay)"]
-        KC["MuseRelayKeychainHelper.app (signed Swift, self-only ACL)"]
-        SVC["src/service.py (HealthOnlyExecutor: system.run / file.* blocked)"]
-        KC -->|"SDK token via anonymous pipe FD (env vars scrubbed)"| SVC
-        SOCK --> SVC
-    end
-
-    SVC -->|"3. Outbound WSS / Noise (no BLE) to fixed side chat"| VM["Muse VM (Dedicated Side Chat)"]
-    VM -->|"4. Receiver runs t3-lane-relay show eventRefId"| SYNC["Report back & sync to Muse clients (including mobile away from home)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/normal-wss-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/normal-wss-en-light.svg" />
+    <img alt="Normal operation flow: unprivileged T3 execution lane submits metadata to local verification layer, passes verified eventRefId over restricted Unix socket to LaunchAgent with Keychain helper and HealthOnlyExecutor, then pushes fixed-template alert over outbound WSS to Muse VM" src="./docs/assets/normal-wss-en-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 

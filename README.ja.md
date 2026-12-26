@@ -12,21 +12,13 @@ T3 Code などのコーディングエージェント実行レーン（Codex / C
 
 エージェントへ依頼を出したあと、完了・停止・失敗を Muse 側へ自動で戻す仕組みがないと、人間が手動で見に行くまで完了済みタスクが放置されてしまいます。本ツールは、**「レーン終了 → 公開 `t3` CLI と成果物の独立照合 → Muse Gadget SDK 経由で Muse へ定型プッシュ通知」** という逆向きの安全な戻り経路を提供します。
 
-```mermaid
-flowchart LR
-    subgraph Before["導入前：片方向しかなく、終わったタスクが放置されがち"]
-        direction LR
-        M1["Muse アシスタント"] -->|"1. 作業を発注"| L1["実行レーン (Codex / Claude / T3)"]
-        L1 -.->|"完了通知が戻らない"| X1["終わったタスクが放置される"]
-    end
-
-    subgraph After["muse-notify-relay 導入後：独立照合つきの逆向き通知"]
-        direction LR
-        M2["Muse アシスタント"] -->|"1. 作業を発注"| L2["実行レーン"]
-        L2 -->|"2. 完了候補を提出 (キーなし)"| R2["muse-notify-relay (t3＋成果物を独立照合)"]
-        R2 -->|"3. WSS 経由で定型通知を送信"| M2
-    end
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/problem-solution-ja-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/problem-solution-ja-light.svg" />
+    <img alt="導入前と導入後の比較図：片方向発注のみでは完了タスクが放置されがちだが、muse-notify-relay 導入後は独立照合つきの定型プッシュ通知で安全に Muse へ戻る" src="./docs/assets/problem-solution-ja-light.svg" width="100%" />
+  </picture>
+</p>
 
 - **clone してすぐ使える同梱構成**：レーン用スキル（`skills/lane-completion-notify`）、発注・待機ラッパー、macOS Keychain ヘルパー、CoreBluetooth ペアリング補助、LaunchAgent 導入スクリプト、設定・環境変数サンプルをすべて同梱しています。利用者が別途用意するのは **Muse Gadget SDK トークンの発行** と **初回 BLE ペアリング** だけです。
 - **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物の照合を通過したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` の定型文で固定サイドチャットへ送信します。
@@ -38,38 +30,23 @@ flowchart LR
 
 ### 1. 初回登録（1 回のみ・BLE）
 
-```mermaid
-flowchart LR
-    MAC["Mac: MuseBLEPair.app / src/pair.py"] <-->|"CoreBluetooth GATT (初回登録のみ)"| APP["iPhone / iPad の Muse アプリ"]
-    APP -->|"資格情報を保存"| STATE["~/.muse-relay/state/pairing.json (0700)"]
-    STATE -.->|"BLE 待受を終了し WSS 直結へ切替"| DONE["通常運用の準備完了"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/initial-ble-ja-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/initial-ble-ja-light.svg" />
+    <img alt="初回登録フロー：Mac と Muse アプリ間で 1 回だけ CoreBluetooth GATT ペアリングを行い pairing.json をローカル保存したのち、BLE 待受を終了して外向き WSS 直結へ切り替える" src="./docs/assets/initial-ble-ja-light.svg" width="100%" />
+  </picture>
+</p>
 
 ### 2. 通常運用（Mac → 外向き WSS → Muse VM）
 
-```mermaid
-flowchart TD
-    LANE["T3 実行レーン (Codex / Claude / Antigravity / OpenCode)"]
-    LANE -->|"1. PROGRESS.md 確定 + lane-notify submit (メタデータのみ)"| VERIFY
-
-    subgraph RELAY["独立照合レイヤー (src/notify_relay.py / t3-dispatch-watch)"]
-        VERIFY["公開 t3 thread show --json と PROGRESS.md / 成果物を照合"]
-        DEDUP["(taskId, runId, terminalStatus, revision) で重複排除・再送制御"]
-        VERIFY --> DEDUP
-    end
-
-    DEDUP -->|"2. 検証済み eventRefId と区分のみ"| SOCK["~/.muse-relay/notify-relay.sock (0600)"]
-
-    subgraph DAEMON["常駐サービス (LaunchAgent: local.muse-notify-relay)"]
-        KC["MuseRelayKeychainHelper.app (署名済み Swift / 自己専用 ACL)"]
-        SVC["src/service.py (HealthOnlyExecutor: system.run / file.* 全遮断)"]
-        KC -->|"匿名パイプ FD でトークン渡し (環境変数は即消去)"| SVC
-        SOCK --> SVC
-    end
-
-    SVC -->|"3. 外向き WSS / Noise (BLE 不要) で固定サイドチャットへ送信"| VM["Muse VM (専用サイドチャット)"]
-    VM -->|"4. 受信側が t3-lane-relay show eventRefId で証跡確認"| SYNC["元依頼先への報告・外出先を含む Muse クライアントへ同期"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/normal-wss-ja-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/normal-wss-ja-light.svg" />
+    <img alt="通常運用フロー：鍵なしの T3 実行レーンがメタデータを独立照合レイヤーへ提出し、検証済み eventRefId のみを限定 Unix ソケット経由で Keychain ヘルパー・HealthOnlyExecutor 付きの常駐サービスへ渡し、外向き WSS で Muse VM へ定型通知する" src="./docs/assets/normal-wss-ja-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 
