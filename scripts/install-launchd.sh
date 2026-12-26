@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Installs and starts the macOS LaunchAgent (`local.muse-notify-relay`).
+# Never overwrites or deletes existing Keychain tokens, ~/.muse-relay/config.json, or pairing.json.
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LABEL="${MUSE_RELAY_LAUNCHD_LABEL:-local.muse-notify-relay}"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
+VENV_PY="${PROJECT_DIR}/.venv/bin/python"
+KC_HELPER="${PROJECT_DIR}/build/MuseRelayKeychainHelper.app/Contents/MacOS/MuseRelayKeychainHelper"
+NODE_BIN="$(command -v node)"
+PATH_ENV="$(dirname "$NODE_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+if [[ ! -x "$VENV_PY" ]]; then
+  echo "Error: Python venv not found at ${VENV_PY}. Run: npm run setup:venv" >&2
+  exit 1
+fi
+if [[ -z "$NODE_BIN" ]]; then
+  echo "Error: node not found in PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$KC_HELPER" ]]; then
+  echo "Building signed MuseRelayKeychainHelper.app..."
+  bash "${PROJECT_DIR}/scripts/build-keychain-helper.sh"
+fi
+
+eval "$(cd "$PROJECT_DIR" && "$NODE_BIN" --input-type=module -e '
+  import { loadConfig } from "./src/config.mjs";
+  const cfg = loadConfig();
+  const nr = cfg.notifyRelay || {};
+  console.log("STATE_DIR=" + JSON.stringify(cfg.resolved.stateDir));
+  console.log("SOCKET_PATH=" + JSON.stringify(cfg.resolved.socketPath));
+  console.log("LEDGER_PATH=" + JSON.stringify(cfg.resolved.ledgerPath));
+  console.log("LOGS_DIR=" + JSON.stringify(cfg.resolved.logsDir));
+  console.log("DISPLAY_NAME=" + JSON.stringify(cfg.displayName || "MuseRelay-Mac"));
+  console.log("KEYCHAIN_SERVICE=" + JSON.stringify(cfg.resolved.keychainService));
+  console.log("SDK_TOKEN_ENV_FILE=" + JSON.stringify(cfg.resolved.sdkTokenEnvFile || ""));
+  console.log("NOTIFY_SESSION_ID=" + JSON.stringify(nr.sessionId || ""));
+')"
+
+mkdir -p "$HOME/Library/LaunchAgents" "$STATE_DIR" "$(dirname "$SOCKET_PATH")" "$LOGS_DIR"
+chmod 700 "$STATE_DIR" "$(dirname "$SOCKET_PATH")" "$LOGS_DIR"
+chmod +x "${PROJECT_DIR}/src/service.py" "${PROJECT_DIR}/src/pair.py" "${PROJECT_DIR}/src/notify_relay.py" "${PROJECT_DIR}/src/t3_dispatch_watch.py"
+
+ENV_FILE_XML=""
+if [[ -n "$SDK_TOKEN_ENV_FILE" ]]; then
+  ENV_FILE_XML="    <key>MUSE_RELAY_ENV_FILE</key>
+    <string>${SDK_TOKEN_ENV_FILE}</string>"
+fi
+
+cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${KC_HELPER}</string>
+    <string>exec-service</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${PROJECT_DIR}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${PATH_ENV}</string>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>MUSEGADGET_STATE_DIR</key>
+    <string>${STATE_DIR}</string>
+    <key>MUSE_RELAY_STATE_DIR</key>
+    <string>${STATE_DIR}</string>
+    <key>MUSE_RELAY_SOCKET</key>
+    <string>${SOCKET_PATH}</string>
+    <key>MUSE_RELAY_LEDGER</key>
+    <string>${LEDGER_PATH}</string>
+    <key>MUSE_RELAY_LOGS_DIR</key>
+    <string>${LOGS_DIR}</string>
+    <key>MUSE_RELAY_DISPLAY_NAME</key>
+    <string>${DISPLAY_NAME}</string>
+    <key>MUSE_RELAY_KEYCHAIN_SERVICE</key>
+    <string>${KEYCHAIN_SERVICE}</string>
+    <key>MUSE_RELAY_SESSION_ID</key>
+    <string>${NOTIFY_SESSION_ID}</string>
+${ENV_FILE_XML}
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${LOGS_DIR}/service.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOGS_DIR}/service.err.log</string>
+</dict>
+</plist>
+EOF
+
+UID_NUM="$(id -u)"
+if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+fi
+launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
+
+echo "Installed and started LaunchAgent: ${LABEL}"
+echo "Plist: ${PLIST_PATH}"
+echo "Launcher: ${KC_HELPER} exec-service"
+echo "Relay Socket: ${SOCKET_PATH} (fixed session=${NOTIFY_SESSION_ID:-UNSET})"
+echo "State Dir: ${STATE_DIR} (persists across reinstalls)"
+echo "Keychain Service (default token store): ${KEYCHAIN_SERVICE}"

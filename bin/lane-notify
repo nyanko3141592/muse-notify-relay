@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Common lane-facing completion candidate submission CLI.
+# Strictly restricted interface: submits PROGRESS-backed candidate metadata ONLY.
+# Contains NO SDK tokens, Keychain access, pairing files, sockets, or arbitrary message sending.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PY_BIN="${PROJECT_DIR}/.venv/bin/python"
+if [[ ! -x "$PY_BIN" ]]; then
+  PY_BIN="$(command -v python3)"
+fi
+
+if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" || "$1" == "help" ]]; then
+  cat <<'EOF'
+lane-notify — Submit a task completion/stop/failure candidate after finalizing PROGRESS.md
+
+Usage:
+  lane-notify submit \
+    --task-id <task-id> \
+    --thread-id <t3-thread-id> \
+    --run-id <t3-run-id> \
+    --status <completed|stopped|failed> \
+    [--progress <path/to/PROGRESS.md>] \
+    [--artifact <path/to/output> ...] \
+    [--revision <rev>]
+
+Notes:
+  - Always update and save PROGRESS.md BEFORE calling `lane-notify submit`.
+  - Free-form message bodies and custom destinations are not accepted.
+  - Final delivery to your Muse assistant is independently verified against T3 and local artifacts by the relay.
+EOF
+  exit 0
+fi
+
+SUBCMD="$1"
+shift
+if [[ "$SUBCMD" != "submit" ]]; then
+  echo "Error: unsupported subcommand '$SUBCMD' (only 'submit' is allowed)" >&2
+  exit 2
+fi
+
+exec "$PY_BIN" "${PROJECT_DIR}/src/notify_relay.py" submit-candidate "$@"

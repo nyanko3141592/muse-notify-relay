@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""Independent T3 verification, deduplication, retry control, and restricted Muse relay client.
+
+Design guarantees:
+- Never reads or handles the Muse Gadget SDK token, Keychain, or pairing.json.
+- Never sends arbitrary message bodies or arbitrary destinations to Muse.
+- Independently verifies every completion candidate via public `t3 thread show --json`
+  and local artifact / PROGRESS.md inspection before emitting a fixed-template event
+  (`eventRefId` + category 完了/停止/失敗) to `notify-relay.sock`.
+- Deduplicates strictly by `(taskId, runId, terminalStatus, revision)` persisted in an
+  atomic, flock-protected ledger (`~/.muse-relay/relay-ledger.json`, mode 0600).
+- Never blindly resends on `send_unknown` (timeout / ambiguous ack); caps retries on
+  definite transport failures and hands remaining undelivered events to an external
+  watchdog / periodic reconciliation job via `t3-lane-relay reconcile`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_HOME_DIR = Path.home() / ".muse-relay"
+DEFAULT_NOTIFY_SOCKET = DEFAULT_HOME_DIR / "notify-relay.sock"
+DEFAULT_LEDGER_PATH = DEFAULT_HOME_DIR / "relay-ledger.json"
+
+TERMINAL_STATUS_TO_CATEGORY: dict[str, str] = {
+    "completed": "完了",
+    "failed": "失敗",
+    "errored": "失敗",
+    "cancelled": "停止",
+    "canceled": "停止",
+    "interrupted": "停止",
+    "waiting": "停止",
+    "needs_input": "停止",
+    "stopped": "停止",
+}
+NON_TERMINAL_STATUSES = frozenset({"running", "queued", "pending", "starting", "in_progress"})
+VALID_CANDIDATE_STATUSES = frozenset({"completed", "stopped", "failed"})
+_ID_RE = re.compile(r"^[A-Za-z0-9:._/@%-]{1,160}$")
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_ts(val: str | None) -> float | None:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        elif v is not None:
+            out[k] = v
+    return out
+
+
+def resolve_relay_config() -> dict[str, Any]:
+    """Load non-secret settings from config.example.json -> ~/.muse-relay/config.json -> config.local.json -> env."""
+    cfg: dict[str, Any] = {}
+    ignore_local = os.environ.get("MUSE_RELAY_IGNORE_LOCAL_CONFIG") == "1"
+    candidates: list[Path] = [PROJECT_ROOT / "config.example.json"]
+    if not ignore_local:
+        candidates.extend([
+            Path.home() / ".muse-relay" / "config.json",
+            PROJECT_ROOT / "config.json",
+            PROJECT_ROOT / "config.local.json",
+        ])
+    explicit = os.environ.get("MUSE_RELAY_CONFIG", "").strip()
+    if explicit:
+        ep = Path(explicit).expanduser()
+        candidates.append(ep if ep.is_absolute() else (PROJECT_ROOT / ep))
+
+    for p in candidates:
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    cfg = _deep_merge(cfg, data)
+            except (OSError, ValueError):
+                pass
+
+    nr = cfg.get("notifyRelay") if isinstance(cfg.get("notifyRelay"), dict) else {}
+
+    def expand(p: str | None, fallback: Path) -> Path:
+        if not p:
+            return fallback
+        path = Path(p).expanduser()
+        return path if path.is_absolute() else (PROJECT_ROOT / path)
+
+    notify_socket = expand(
+        os.environ.get("MUSE_RELAY_SOCKET") or cfg.get("socketPath"),
+        DEFAULT_NOTIFY_SOCKET,
+    )
+    ledger_path = expand(
+        os.environ.get("MUSE_RELAY_LEDGER") or cfg.get("ledgerPath"),
+        DEFAULT_LEDGER_PATH,
+    )
+    logs_dir = expand(
+        os.environ.get("MUSE_RELAY_LOGS_DIR") or cfg.get("logsDir"),
+        DEFAULT_HOME_DIR / "logs",
+    )
+    session_id = (
+        os.environ["MUSE_RELAY_SESSION_ID"]
+        if "MUSE_RELAY_SESSION_ID" in os.environ
+        else str(nr.get("sessionId") or "")
+    )
+    t3_bin_cfg = str(os.environ.get("T3_BIN") or nr.get("t3Bin") or "t3").strip()
+    return {
+        "socketPath": notify_socket,
+        "ledgerPath": ledger_path,
+        "logsDir": logs_dir,
+        "sessionId": session_id,
+        "t3Bin": t3_bin_cfg,
+        "maxRetryAttempts": max(1, int(nr.get("maxRetryAttempts", 3))),
+        "retryBaseSec": max(1, int(nr.get("retryBaseSec", 5))),
+        "watchMaxSec": max(60, int(nr.get("watchMaxSec", 14400))),
+    }
+
+
+def resolve_t3_bin() -> str:
+    cfg_bin = resolve_relay_config().get("t3Bin") or "t3"
+    if Path(cfg_bin).is_absolute():
+        return cfg_bin
+    found = shutil.which(cfg_bin)
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / cfg_bin)
+
+
+def make_dedup_key(task_id: str, run_id: str, terminal_status: str, revision: str) -> str:
+    raw = f"{task_id}|{run_id}|{terminal_status}|{revision}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"dk-{digest}"
+
+
+def make_event_ref_id(dedup_key: str, created_epoch: float) -> str:
+    stamp = datetime.fromtimestamp(created_epoch, tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    digest = hashlib.sha256(f"{dedup_key}|{created_epoch:.6f}".encode("utf-8")).hexdigest()[:12]
+    return f"evt-{stamp}-{digest}"
+
+
+def sha256_file_prefix(path: Path, chars: int = 16) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()[:chars]
+    except OSError:
+        return None
+
+
+def is_within_dir(target: Path, base: Path) -> bool:
+    try:
+        target.resolve().relative_to(base.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+class RelayLedger:
+    """Atomic, flock-serialized JSON ledger for dispatches, candidates, and verified events."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock_path = path.parent / f".{path.name}.lock"
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def load(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"version": 1, "dispatches": {}, "latestTaskRun": {}, "candidates": {}, "events": {}, "eventByRef": {}}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("version", 1)
+                data.setdefault("dispatches", {})
+                data.setdefault("latestTaskRun", {})
+                data.setdefault("candidates", {})
+                data.setdefault("events", {})
+                data.setdefault("eventByRef", {})
+                return data
+        except (OSError, ValueError):
+            pass
+        return {"version": 1, "dispatches": {}, "latestTaskRun": {}, "candidates": {}, "events": {}, "eventByRef": {}}
+
+    def save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = self.path.parent / f".{self.path.name}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            os.chmod(self.path, 0o600)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+
+
+def default_t3_show_runner(thread_id: str) -> dict[str, Any]:
+    """Query public `t3 thread show --json <threadId>` independently."""
+    t3_bin = resolve_t3_bin()
+    if not Path(t3_bin).exists():
+        raise FileNotFoundError(f"t3 CLI not found at {t3_bin}")
+    proc = subprocess.run(
+        [t3_bin, "thread", "show", "--messages", "1", "--json", thread_id],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"t3 thread show failed: {err}")
+    parsed = json.loads(proc.stdout)
+    if not isinstance(parsed, dict):
+        raise ValueError("unexpected non-object output from t3 thread show --json")
+    if "thread" in parsed and isinstance(parsed["thread"], dict):
+        return parsed["thread"]
+    return parsed
+
+
+def default_relay_socket_rpc(socket_path: Path, payload: dict[str, Any], timeout_s: float = 20.0) -> dict[str, Any]:
+    """Send a single JSON line to notify-relay.sock and read one JSON line reply."""
+    if not socket_path.exists():
+        return {"ok": False, "deliveryState": "socket_unavailable", "error": f"relay socket not found: {socket_path}"}
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect(str(socket_path))
+        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > 512 * 1024:
+                break
+        if not buf:
+            return {"ok": False, "deliveryState": "send_unknown", "error": "empty reply from notify relay socket"}
+        line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+        return json.loads(line)
+    except socket.timeout:
+        return {"ok": False, "deliveryState": "send_unknown", "error": "timeout waiting for notify relay socket"}
+    except OSError as exc:
+        return {"ok": False, "deliveryState": "socket_unavailable", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        sock.close()
+
+
+def _extract_t3_fields(t3_data: dict[str, Any]) -> dict[str, Any]:
+    thread_id = str(t3_data.get("threadId") or t3_data.get("id") or "")
+    latest_run_id = str(
+        t3_data.get("latestRunId")
+        or t3_data.get("runId")
+        or (t3_data.get("latestRun", {}).get("runId") if isinstance(t3_data.get("latestRun"), dict) else "")
+        or ""
+    )
+    status = str(
+        t3_data.get("status")
+        or (t3_data.get("latestRun", {}).get("status") if isinstance(t3_data.get("latestRun"), dict) else "")
+        or ""
+    ).strip().lower()
+    provider = str(
+        t3_data.get("providerInstanceId")
+        or t3_data.get("provider")
+        or (t3_data.get("latestRun", {}).get("providerInstanceId") if isinstance(t3_data.get("latestRun"), dict) else "")
+        or ""
+    ).strip()
+    model = str(
+        t3_data.get("executedModel")
+        or t3_data.get("model")
+        or (t3_data.get("latestRun", {}).get("model") if isinstance(t3_data.get("latestRun"), dict) else "")
+        or ""
+    ).strip()
+    error = t3_data.get("error")
+    if isinstance(error, dict):
+        error = error.get("message") or json.dumps(error, ensure_ascii=False)
+    elif error is not None:
+        error = str(error)
+    return {
+        "threadId": thread_id,
+        "latestRunId": latest_run_id,
+        "status": status,
+        "providerInstanceId": provider,
+        "model": model,
+        "error": error,
+        "branch": t3_data.get("branch"),
+        "worktreePath": t3_data.get("worktreePath"),
+        "linkedPullRequest": t3_data.get("linkedPullRequest"),
+    }
+
+
+def _verify_artifacts(
+    dispatch: dict[str, Any],
+    *,
+    progress_override: str | None = None,
+    declared_artifacts: list[str] | None = None,
+) -> dict[str, Any]:
+    work_dir_str = dispatch.get("workDir") or ""
+    work_dir = Path(work_dir_str).expanduser().resolve() if work_dir_str else None
+    dispatched_epoch = parse_iso_ts(dispatch.get("dispatchedAt")) or 0.0
+
+    raw_progress = progress_override or dispatch.get("progressPath") or (str(work_dir / "PROGRESS.md") if work_dir else "")
+    progress_path = Path(raw_progress).expanduser() if raw_progress else None
+    progress_within = bool(progress_path and work_dir and is_within_dir(progress_path, work_dir))
+    if progress_path and not work_dir:
+        progress_within = True
+
+    progress_exists = False
+    progress_mtime = None
+    progress_updated = False
+    progress_sha = None
+
+    if progress_path and progress_within and progress_path.is_file():
+        st = progress_path.stat()
+        progress_exists = True
+        progress_mtime = st.st_mtime
+        progress_updated = st.st_mtime >= (dispatched_epoch - 1.0)
+        progress_sha = sha256_file_prefix(progress_path)
+
+    verified_artifacts: list[dict[str, Any]] = []
+    rejected_artifacts: list[str] = []
+    for raw_art in (declared_artifacts or []):
+        if not raw_art or not isinstance(raw_art, str):
+            continue
+        p = Path(raw_art).expanduser()
+        if not p.is_absolute() and work_dir:
+            p = work_dir / p
+        if work_dir and not is_within_dir(p, work_dir):
+            rejected_artifacts.append(raw_art)
+            continue
+        if p.is_file():
+            st = p.stat()
+            verified_artifacts.append({
+                "path": str(p.resolve()),
+                "exists": True,
+                "sizeBytes": st.st_size,
+                "sha256Prefix": sha256_file_prefix(p),
+                "updatedSinceDispatch": st.st_mtime >= (dispatched_epoch - 1.0),
+            })
+        else:
+            verified_artifacts.append({
+                "path": str(p),
+                "exists": False,
+                "sizeBytes": 0,
+                "sha256Prefix": None,
+                "updatedSinceDispatch": False,
+            })
+
+    has_existing_artifact = any(a["exists"] for a in verified_artifacts)
+    evidence_ok = bool((progress_exists and progress_updated) or has_existing_artifact)
+    return {
+        "progressPath": str(progress_path) if progress_path else None,
+        "progressWithinWorkDir": progress_within,
+        "progressExists": progress_exists,
+        "progressUpdatedSinceDispatch": progress_updated,
+        "progressMtime": progress_mtime,
+        "progressSha256Prefix": progress_sha,
+        "artifacts": verified_artifacts,
+        "rejectedOutsideWorkDir": rejected_artifacts,
+        "evidenceOk": evidence_ok,
+    }
+
+
+class NotifyRelayController:
+    """Orchestrates dispatch registration, independent T3 verification, dedup, and relay delivery."""
+
+    def __init__(
+        self,
+        *,
+        ledger_path: Path | None = None,
+        notify_socket_path: Path | None = None,
+        max_retry_attempts: int | None = None,
+        retry_base_sec: int | None = None,
+        t3_show_runner: Callable[[str], dict[str, Any]] = default_t3_show_runner,
+        socket_rpc: Callable[[Path, dict[str, Any], float], dict[str, Any]] = default_relay_socket_rpc,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        cfg = resolve_relay_config()
+        self.ledger = RelayLedger(ledger_path or cfg["ledgerPath"])
+        self.notify_socket_path = notify_socket_path or cfg["socketPath"]
+        self.max_retry_attempts = max_retry_attempts if max_retry_attempts is not None else cfg["maxRetryAttempts"]
+        self.retry_base_sec = retry_base_sec if retry_base_sec is not None else cfg["retryBaseSec"]
+        self.t3_show_runner = t3_show_runner
+        self.socket_rpc = socket_rpc
+        self.clock = clock
+
+    def register_dispatch(
+        self,
+        *,
+        task_id: str,
+        thread_id: str,
+        run_id: str,
+        assigned_provider: str = "",
+        assigned_model: str = "",
+        origin_channel: str = "main",
+        work_dir: str = "",
+        progress_path: str = "",
+        revision: str = "r1",
+        watcher_pid: int | None = None,
+    ) -> dict[str, Any]:
+        for label, val in (("taskId", task_id), ("threadId", thread_id), ("runId", run_id), ("revision", revision)):
+            if not val or not _ID_RE.fullmatch(val):
+                return {"ok": False, "error": f"invalid_{label}"}
+
+        now_iso = utc_now_iso()
+        resolved_work_dir = str(Path(work_dir).expanduser().resolve()) if work_dir else ""
+        resolved_progress = (
+            str(Path(progress_path).expanduser().resolve())
+            if progress_path
+            else (str(Path(resolved_work_dir) / "PROGRESS.md") if resolved_work_dir else "")
+        )
+
+        with self.ledger.locked():
+            data = self.ledger.load()
+            prev_run_id = data["latestTaskRun"].get(task_id)
+            superseded_prev = None
+            if prev_run_id and prev_run_id != run_id and prev_run_id in data["dispatches"]:
+                data["dispatches"][prev_run_id]["superseded"] = True
+                data["dispatches"][prev_run_id]["supersededBy"] = run_id
+                data["dispatches"][prev_run_id]["supersededAt"] = now_iso
+                superseded_prev = prev_run_id
+
+            record = {
+                "taskId": task_id,
+                "threadId": thread_id,
+                "runId": run_id,
+                "assignedProvider": assigned_provider.strip(),
+                "assignedModel": assigned_model.strip(),
+                "originChannel": origin_channel.strip() or "main",
+                "workDir": resolved_work_dir,
+                "progressPath": resolved_progress,
+                "revision": revision.strip(),
+                "dispatchedAt": now_iso,
+                "superseded": False,
+                "supersededBy": None,
+                "watcherPid": watcher_pid,
+            }
+            data["dispatches"][run_id] = record
+            data["latestTaskRun"][task_id] = run_id
+            self.ledger.save(data)
+
+        return {"ok": True, "dispatch": record, "supersededRunId": superseded_prev}
+
+    def set_watcher_pid(self, run_id: str, pid: int) -> None:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            if run_id in data["dispatches"]:
+                data["dispatches"][run_id]["watcherPid"] = pid
+                self.ledger.save(data)
+
+    def is_run_superseded(self, run_id: str) -> bool:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            d = data["dispatches"].get(run_id)
+            return bool(d and d.get("superseded"))
+
+    def submit_candidate(
+        self,
+        *,
+        task_id: str,
+        thread_id: str,
+        run_id: str,
+        claimed_status: str,
+        progress_path: str | None = None,
+        artifacts: list[str] | None = None,
+        revision: str | None = None,
+    ) -> dict[str, Any]:
+        if claimed_status not in VALID_CANDIDATE_STATUSES:
+            return {"ok": False, "outcome": "rejected", "error": "invalid_claimed_status"}
+
+        return self.verify_and_relay(
+            task_id=task_id,
+            thread_id=thread_id,
+            run_id=run_id,
+            source="lane_skill",
+            claimed_status=claimed_status,
+            progress_override=progress_path,
+            declared_artifacts=artifacts or [],
+            revision_override=revision,
+        )
+
+    def verify_and_relay(
+        self,
+        *,
+        task_id: str,
+        thread_id: str,
+        run_id: str,
+        source: str = "dispatch_watcher",
+        claimed_status: str | None = None,
+        progress_override: str | None = None,
+        declared_artifacts: list[str] | None = None,
+        revision_override: str | None = None,
+    ) -> dict[str, Any]:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            dispatch = data["dispatches"].get(run_id)
+            if not dispatch:
+                return {"ok": False, "outcome": "rejected", "error": "unregistered_dispatch"}
+            if dispatch.get("taskId") != task_id:
+                return {"ok": False, "outcome": "rejected", "error": "task_id_mismatch"}
+            if dispatch.get("threadId") != thread_id:
+                return {"ok": False, "outcome": "rejected", "error": "thread_id_mismatch"}
+            if dispatch.get("superseded"):
+                return {
+                    "ok": False,
+                    "outcome": "rejected",
+                    "error": "superseded_run",
+                    "supersededBy": dispatch.get("supersededBy"),
+                }
+            if revision_override and revision_override != dispatch.get("revision"):
+                return {"ok": False, "outcome": "rejected", "error": "revision_mismatch"}
+
+            if source == "lane_skill":
+                data["candidates"][run_id] = {
+                    "taskId": task_id,
+                    "threadId": thread_id,
+                    "runId": run_id,
+                    "claimedStatus": claimed_status,
+                    "progressPath": progress_override,
+                    "artifacts": list(declared_artifacts or []),
+                    "submittedAt": utc_now_iso(),
+                }
+                self.ledger.save(data)
+            prev_candidate = data["candidates"].get(run_id)
+
+        try:
+            raw_t3 = self.t3_show_runner(thread_id)
+        except Exception as exc:
+            return {"ok": False, "outcome": "t3_query_failed", "error": str(exc)}
+
+        t3_info = _extract_t3_fields(raw_t3)
+        if t3_info["threadId"] and t3_info["threadId"] != thread_id:
+            return {"ok": False, "outcome": "rejected", "error": "t3_thread_id_mismatch"}
+        if t3_info["latestRunId"] and t3_info["latestRunId"] != run_id:
+            return {
+                "ok": False,
+                "outcome": "rejected",
+                "error": "run_id_not_latest",
+                "latestRunId": t3_info["latestRunId"],
+            }
+
+        assigned_provider = dispatch.get("assignedProvider") or ""
+        assigned_model = dispatch.get("assignedModel") or ""
+        if assigned_provider and t3_info["providerInstanceId"] and t3_info["providerInstanceId"] != assigned_provider:
+            return {
+                "ok": False,
+                "outcome": "rejected",
+                "error": "assigned_provider_mismatch",
+                "expectedProvider": assigned_provider,
+                "actualProvider": t3_info["providerInstanceId"],
+            }
+        if assigned_model and t3_info["model"] and t3_info["model"] != assigned_model:
+            return {
+                "ok": False,
+                "outcome": "rejected",
+                "error": "assigned_model_mismatch",
+                "expectedModel": assigned_model,
+                "actualModel": t3_info["model"],
+            }
+
+        t3_status = t3_info["status"]
+        if t3_status in NON_TERMINAL_STATUSES or not t3_status:
+            return {
+                "ok": True,
+                "outcome": "deferred_still_running",
+                "t3Status": t3_status or "unknown",
+                "taskId": task_id,
+                "runId": run_id,
+            }
+
+        if t3_status not in TERMINAL_STATUS_TO_CATEGORY:
+            return {"ok": False, "outcome": "rejected", "error": f"unrecognized_t3_status:{t3_status}"}
+
+        merged_artifacts = list(declared_artifacts or [])
+        merged_progress = progress_override
+        if prev_candidate:
+            if not merged_artifacts and isinstance(prev_candidate.get("artifacts"), list):
+                merged_artifacts = list(prev_candidate["artifacts"])
+            if not merged_progress and prev_candidate.get("progressPath"):
+                merged_progress = prev_candidate["progressPath"]
+
+        artifact_info = _verify_artifacts(
+            dispatch,
+            progress_override=merged_progress,
+            declared_artifacts=merged_artifacts,
+        )
+
+        category = TERMINAL_STATUS_TO_CATEGORY[t3_status]
+        terminal_status = t3_status
+        evidence_downgrade = False
+        if t3_status == "completed" and not artifact_info["evidenceOk"]:
+            terminal_status = "completed_missing_evidence"
+            category = "停止"
+            evidence_downgrade = True
+
+        lane_claim_mismatch = bool(
+            claimed_status
+            and (
+                (claimed_status == "completed" and category != "完了")
+                or (claimed_status == "failed" and category == "完了")
+            )
+        )
+
+        revision = dispatch["revision"]
+        dedup_key = make_dedup_key(task_id, run_id, terminal_status, revision)
+        now_epoch = self.clock()
+        should_deliver = False
+        event_ref_id = ""
+
+        with self.ledger.locked():
+            data = self.ledger.load()
+            if data["dispatches"].get(run_id, {}).get("superseded"):
+                return {"ok": False, "outcome": "rejected", "error": "superseded_run"}
+
+            existing = data["events"].get(dedup_key)
+            if existing:
+                event_ref_id = existing["eventRefId"]
+                dstate = existing["delivery"]["state"]
+                if dstate == "sent_acked":
+                    return {
+                        "ok": True,
+                        "outcome": "duplicate_suppressed",
+                        "eventRefId": event_ref_id,
+                        "dedupKey": dedup_key,
+                        "category": existing["category"],
+                        "deliveryState": dstate,
+                    }
+                if dstate == "send_unknown":
+                    return {
+                        "ok": True,
+                        "outcome": "send_unknown_requires_history_check",
+                        "eventRefId": event_ref_id,
+                        "dedupKey": dedup_key,
+                        "category": existing["category"],
+                        "deliveryState": dstate,
+                    }
+                if dstate == "pending_watchdog_recovery" or existing["delivery"]["attempts"] >= existing["delivery"]["maxAttempts"]:
+                    return {
+                        "ok": True,
+                        "outcome": "retry_exhausted_pending_watchdog",
+                        "eventRefId": event_ref_id,
+                        "dedupKey": dedup_key,
+                        "category": existing["category"],
+                        "deliveryState": existing["delivery"]["state"],
+                    }
+                next_retry = existing["delivery"].get("nextRetryAt")
+                if next_retry is not None and now_epoch < float(next_retry):
+                    return {
+                        "ok": True,
+                        "outcome": "retry_backoff_active",
+                        "eventRefId": event_ref_id,
+                        "dedupKey": dedup_key,
+                        "nextRetryAt": next_retry,
+                        "deliveryState": dstate,
+                    }
+                should_deliver = True
+            else:
+                event_ref_id = make_event_ref_id(dedup_key, now_epoch)
+                event_rec = {
+                    "eventRefId": event_ref_id,
+                    "dedupKey": dedup_key,
+                    "dedupTuple": {
+                        "taskId": task_id,
+                        "runId": run_id,
+                        "terminalStatus": terminal_status,
+                        "revision": revision,
+                    },
+                    "category": category,
+                    "evidenceDowngrade": evidence_downgrade,
+                    "laneClaimMismatch": lane_claim_mismatch,
+                    "claimedStatus": claimed_status,
+                    "candidateSource": source,
+                    "createdAt": utc_now_iso(),
+                    "t3Verification": {**t3_info, "verifiedAt": utc_now_iso()},
+                    "artifactVerification": artifact_info,
+                    "dispatchSnapshot": {
+                        "taskId": dispatch["taskId"],
+                        "threadId": dispatch["threadId"],
+                        "runId": dispatch["runId"],
+                        "assignedProvider": dispatch["assignedProvider"],
+                        "assignedModel": dispatch["assignedModel"],
+                        "originChannel": dispatch["originChannel"],
+                        "workDir": dispatch["workDir"],
+                        "progressPath": dispatch["progressPath"],
+                        "revision": dispatch["revision"],
+                        "dispatchedAt": dispatch["dispatchedAt"],
+                    },
+                    "delivery": {
+                        "state": "pending_send",
+                        "attempts": 0,
+                        "maxAttempts": self.max_retry_attempts,
+                        "nextRetryAt": None,
+                        "lastError": None,
+                        "sentAt": None,
+                        "sessionId": None,
+                        "museMessageId": None,
+                    },
+                    "inspection": {
+                        "inspected": False,
+                        "inspectedAt": None,
+                        "inspectorNote": None,
+                    },
+                }
+                data["events"][dedup_key] = event_rec
+                data["eventByRef"][event_ref_id] = dedup_key
+                self.ledger.save(data)
+                should_deliver = True
+
+        if not should_deliver:
+            return {"ok": False, "outcome": "internal_noop", "eventRefId": event_ref_id}
+
+        return self._attempt_deliver(dedup_key, event_ref_id, category)
+
+    def _attempt_deliver(self, dedup_key: str, event_ref_id: str, category: str) -> dict[str, Any]:
+        rpc_res = self.socket_rpc(
+            self.notify_socket_path,
+            {
+                "op": "send_verified_event",
+                "eventRefId": event_ref_id,
+                "category": category,
+                "dedupKey": dedup_key,
+            },
+            20.0,
+        )
+
+        now_epoch = self.clock()
+        now_iso = utc_now_iso()
+
+        with self.ledger.locked():
+            data = self.ledger.load()
+            ev = data["events"].get(dedup_key)
+            if not ev:
+                return {"ok": False, "outcome": "missing_event", "eventRefId": event_ref_id}
+
+            delivery = ev["delivery"]
+            delivery["attempts"] += 1
+
+            if rpc_res.get("ok") and rpc_res.get("deliveryState") == "sent_acked":
+                delivery["state"] = "sent_acked"
+                delivery["sentAt"] = now_iso
+                delivery["sessionId"] = rpc_res.get("sessionId")
+                delivery["museMessageId"] = rpc_res.get("messageId")
+                delivery["lastError"] = None
+                delivery["nextRetryAt"] = None
+                self.ledger.save(data)
+                return {
+                    "ok": True,
+                    "outcome": "sent_acked",
+                    "eventRefId": event_ref_id,
+                    "dedupKey": dedup_key,
+                    "category": category,
+                    "sessionId": delivery["sessionId"],
+                    "messageId": delivery["museMessageId"],
+                    "attempts": delivery["attempts"],
+                }
+
+            dstate = str(rpc_res.get("deliveryState") or "send_error")
+            delivery["lastError"] = str(rpc_res.get("error") or dstate)
+
+            if dstate == "send_unknown":
+                delivery["state"] = "send_unknown"
+                delivery["nextRetryAt"] = None
+            elif dstate == "blocked_no_session_id":
+                delivery["state"] = "blocked_no_session_id"
+                delivery["nextRetryAt"] = None
+            elif delivery["attempts"] >= delivery["maxAttempts"]:
+                delivery["state"] = "pending_watchdog_recovery"
+                delivery["nextRetryAt"] = None
+            else:
+                backoff = self.retry_base_sec * (2 ** (delivery["attempts"] - 1))
+                delivery["state"] = "retry_waiting"
+                delivery["nextRetryAt"] = now_epoch + backoff
+
+            self.ledger.save(data)
+            return {
+                "ok": False,
+                "outcome": delivery["state"],
+                "eventRefId": event_ref_id,
+                "dedupKey": dedup_key,
+                "category": category,
+                "attempts": delivery["attempts"],
+                "maxAttempts": delivery["maxAttempts"],
+                "nextRetryAt": delivery["nextRetryAt"],
+                "error": delivery["lastError"],
+            }
+
+    def show_event(self, event_ref_id: str) -> dict[str, Any]:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            dk = data["eventByRef"].get(event_ref_id)
+            if not dk or dk not in data["events"]:
+                return {"ok": False, "error": "event_not_found", "eventRefId": event_ref_id}
+            ev = data["events"][dk]
+            run_id = ev["dispatchSnapshot"]["runId"]
+            latest_run = data["latestTaskRun"].get(ev["dispatchSnapshot"]["taskId"])
+            is_current = (latest_run == run_id) and not data["dispatches"].get(run_id, {}).get("superseded", False)
+            return {"ok": True, "isCurrentRevision": is_current, "event": ev}
+
+    def list_pending(self) -> dict[str, Any]:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            unsent = []
+            uninspected = []
+            for ev in data["events"].values():
+                if ev["delivery"]["state"] != "sent_acked":
+                    unsent.append(ev)
+                if not ev["inspection"]["inspected"]:
+                    uninspected.append(ev)
+            return {"ok": True, "unsentCount": len(unsent), "uninspectedCount": len(uninspected), "unsent": unsent, "uninspected": uninspected}
+
+    def mark_inspected(self, event_ref_id: str, note: str = "") -> dict[str, Any]:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            dk = data["eventByRef"].get(event_ref_id)
+            if not dk or dk not in data["events"]:
+                return {"ok": False, "error": "event_not_found"}
+            ev = data["events"][dk]
+            ev["inspection"]["inspected"] = True
+            ev["inspection"]["inspectedAt"] = utc_now_iso()
+            ev["inspection"]["inspectorNote"] = note[:500]
+            self.ledger.save(data)
+            return {"ok": True, "eventRefId": event_ref_id, "inspection": ev["inspection"]}
+
+    def confirm_undelivered(self, event_ref_id: str) -> dict[str, Any]:
+        with self.ledger.locked():
+            data = self.ledger.load()
+            dk = data["eventByRef"].get(event_ref_id)
+            if not dk or dk not in data["events"]:
+                return {"ok": False, "error": "event_not_found"}
+            ev = data["events"][dk]
+            if ev["delivery"]["state"] != "send_unknown":
+                return {"ok": False, "error": f"event_state_is_{ev['delivery']['state']}"}
+            ev["delivery"]["state"] = "retry_waiting"
+            ev["delivery"]["nextRetryAt"] = self.clock()
+            if ev["delivery"]["attempts"] >= ev["delivery"]["maxAttempts"]:
+                ev["delivery"]["maxAttempts"] = ev["delivery"]["attempts"] + 1
+            self.ledger.save(data)
+            return {"ok": True, "eventRefId": event_ref_id, "delivery": ev["delivery"]}
+
+    def reconcile_once(self, *, dry_run: bool = False) -> dict[str, Any]:
+        checked_dispatches = []
+        retried_events = []
+
+        with self.ledger.locked():
+            data = self.ledger.load()
+            active_dispatches = [d for d in data["dispatches"].values() if not d.get("superseded")]
+            retryable = [
+                ev
+                for ev in data["events"].values()
+                if ev["delivery"]["state"] in ("pending_send", "retry_waiting")
+                and ev["delivery"]["attempts"] < ev["delivery"]["maxAttempts"]
+                and (ev["delivery"].get("nextRetryAt") is None or self.clock() >= float(ev["delivery"]["nextRetryAt"]))
+            ]
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "activeDispatchesCount": len(active_dispatches),
+                "retryableEventsCount": len(retryable),
+                "checkedDispatches": [
+                    {"taskId": d["taskId"], "runId": d["runId"], "threadId": d["threadId"]}
+                    for d in active_dispatches
+                ],
+                "retriedEvents": [
+                    {"eventRefId": ev["eventRefId"], "state": ev["delivery"]["state"], "attempts": ev["delivery"]["attempts"]}
+                    for ev in retryable
+                ],
+            }
+
+        for ev in retryable:
+            res = self._attempt_deliver(ev["dedupKey"], ev["eventRefId"], ev["category"])
+            retried_events.append(res)
+
+        for d in active_dispatches:
+            res = self.verify_and_relay(
+                task_id=d["taskId"],
+                thread_id=d["threadId"],
+                run_id=d["runId"],
+                source="reconcile",
+            )
+            checked_dispatches.append({
+                "taskId": d["taskId"],
+                "runId": d["runId"],
+                "outcome": res.get("outcome"),
+                "ok": res.get("ok"),
+            })
+
+        return {
+            "ok": True,
+            "dryRun": False,
+            "checkedDispatches": checked_dispatches,
+            "retriedEvents": retried_events,
+        }
+
+    def status(self) -> dict[str, Any]:
+        sock_status = self.socket_rpc(self.notify_socket_path, {"op": "relay_status"}, 3.0)
+        with self.ledger.locked():
+            data = self.ledger.load()
+            counts: dict[str, int] = {}
+            for ev in data["events"].values():
+                st = ev["delivery"]["state"]
+                counts[st] = counts.get(st, 0) + 1
+            summary = {
+                "ledgerPath": str(self.ledger.path),
+                "dispatchesTotal": len(data["dispatches"]),
+                "eventsTotal": len(data["events"]),
+                "deliveryCounts": counts,
+            }
+        return {"ok": True, "ledger": summary, "socket": sock_status}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="muse-notify-relay CLI for verified lane notifications")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_reg = sub.add_parser("register-dispatch", help="Register a task dispatch record")
+    p_reg.add_argument("--task-id", required=True)
+    p_reg.add_argument("--thread-id", required=True)
+    p_reg.add_argument("--run-id", required=True)
+    p_reg.add_argument("--provider", default="")
+    p_reg.add_argument("--model", default="")
+    p_reg.add_argument("--origin", default="main")
+    p_reg.add_argument("--work-dir", default="")
+    p_reg.add_argument("--progress", default="")
+    p_reg.add_argument("--revision", default="r1")
+
+    p_sub = sub.add_parser("submit-candidate", help="Submit a lane completion/stop/failure candidate")
+    p_sub.add_argument("--task-id", required=True)
+    p_sub.add_argument("--thread-id", required=True)
+    p_sub.add_argument("--run-id", required=True)
+    p_sub.add_argument("--status", required=True, choices=["completed", "stopped", "failed"])
+    p_sub.add_argument("--progress", default=None)
+    p_sub.add_argument("--artifact", action="append", default=[])
+    p_sub.add_argument("--revision", default=None)
+
+    p_ver = sub.add_parser("verify-run", help="Independently verify a T3 run and relay if terminal")
+    p_ver.add_argument("--task-id", required=True)
+    p_ver.add_argument("--thread-id", required=True)
+    p_ver.add_argument("--run-id", required=True)
+    p_ver.add_argument("--source", default="dispatch_watcher")
+
+    p_show = sub.add_parser("show", help="Trusted read-only lookup of a verified event by eventRefId")
+    p_show.add_argument("event_ref_id")
+
+    sub.add_parser("list-pending", help="List unsent or uninspected verified events")
+    p_rec = sub.add_parser("reconcile", help="One-shot sweep for watchdog / periodic recovery")
+    p_rec.add_argument("--dry-run", action="store_true", help="Inspect pending dispatches/events without mutating state")
+    sub.add_parser("status", help="Show relay ledger and socket status")
+
+    p_ins = sub.add_parser("mark-inspected", help="Mark an event as inspected by the receiving assistant")
+    p_ins.add_argument("event_ref_id")
+    p_ins.add_argument("--note", default="")
+
+    p_conf = sub.add_parser("confirm-undelivered", help="Confirm send_unknown event did not arrive in Muse history")
+    p_conf.add_argument("event_ref_id")
+
+    args = ap.parse_args(argv)
+    ctrl = NotifyRelayController()
+
+    if args.cmd == "register-dispatch":
+        res = ctrl.register_dispatch(
+            task_id=args.task_id,
+            thread_id=args.thread_id,
+            run_id=args.run_id,
+            assigned_provider=args.provider,
+            assigned_model=args.model,
+            origin_channel=args.origin,
+            work_dir=args.work_dir,
+            progress_path=args.progress,
+            revision=args.revision,
+        )
+    elif args.cmd == "submit-candidate":
+        res = ctrl.submit_candidate(
+            task_id=args.task_id,
+            thread_id=args.thread_id,
+            run_id=args.run_id,
+            claimed_status=args.status,
+            progress_path=args.progress,
+            artifacts=args.artifact,
+            revision=args.revision,
+        )
+    elif args.cmd == "verify-run":
+        res = ctrl.verify_and_relay(
+            task_id=args.task_id,
+            thread_id=args.thread_id,
+            run_id=args.run_id,
+            source=args.source,
+        )
+    elif args.cmd == "show":
+        res = ctrl.show_event(args.event_ref_id)
+    elif args.cmd == "list-pending":
+        res = ctrl.list_pending()
+    elif args.cmd == "reconcile":
+        res = ctrl.reconcile_once(dry_run=bool(args.dry_run))
+    elif args.cmd == "mark-inspected":
+        res = ctrl.mark_inspected(args.event_ref_id, args.note)
+    elif args.cmd == "confirm-undelivered":
+        res = ctrl.confirm_undelivered(args.event_ref_id)
+    elif args.cmd == "status":
+        res = ctrl.status()
+    else:
+        res = {"ok": False, "error": "unknown_cmd"}
+
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

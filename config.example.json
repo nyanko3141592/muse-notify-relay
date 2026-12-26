@@ -1,0 +1,17 @@
+{
+  "displayName": "MuseRelay-Mac",
+  "stateDir": "~/.muse-relay/state",
+  "socketPath": "~/.muse-relay/notify-relay.sock",
+  "ledgerPath": "~/.muse-relay/relay-ledger.json",
+  "logsDir": "~/.muse-relay/logs",
+  "keychainService": "local.muse-notify-relay.sdk-token",
+  "sdkTokenEnv": "MUSE_RELAY_SDK_TOKEN",
+  "sdkTokenEnvFile": "",
+  "notifyRelay": {
+    "sessionId": "t3-lane-notify",
+    "t3Bin": "t3",
+    "maxRetryAttempts": 3,
+    "retryBaseSec": 5,
+    "watchMaxSec": 14400
+  }
+}

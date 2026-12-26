@@ -1,0 +1,47 @@
+{
+  "name": "muse-notify-relay",
+  "version": "0.1.0",
+  "description": "Standalone reverse-webhook / verified push notification relay from T3 Code lanes and coding agents to Muse via Muse Gadget SDK (macOS Keychain + independent verification)",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nyanko3141592/muse-notify-relay.git"
+  },
+  "homepage": "https://github.com/nyanko3141592/muse-notify-relay#readme",
+  "bugs": {
+    "url": "https://github.com/nyanko3141592/muse-notify-relay/issues"
+  },
+  "keywords": [
+    "muse",
+    "muse-gadget-sdk",
+    "t3-code",
+    "coding-agent",
+    "push-notification",
+    "reverse-webhook",
+    "macos",
+    "keychain"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "muse-relay": "./bin/muse-relay",
+    "lane-notify": "./bin/lane-notify",
+    "t3-lane-relay": "./bin/t3-lane-relay",
+    "t3-dispatch-watch": "./bin/t3-dispatch-watch"
+  },
+  "scripts": {
+    "setup:venv": "bash scripts/setup-venv.sh",
+    "build:ble": "bash scripts/build-ble.sh",
+    "build:keychain": "bash scripts/build-keychain-helper.sh",
+    "install:service": "bash scripts/install-launchd.sh",
+    "uninstall:service": "bash scripts/uninstall-launchd.sh",
+    "install:all": "bash scripts/install.sh",
+    "setup": "node src/cli.mjs setup",
+    "verify": "node scripts/verify-step4.mjs",
+    "verify:step4": "node scripts/verify-step4.mjs",
+    "test": "node scripts/test-relay.mjs",
+    "audit:dist": "node scripts/audit-dist.mjs"
+  }
+}

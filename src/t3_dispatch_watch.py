@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Public-CLI T3 dispatch wrapper and detached per-run terminal watcher.
+
+Uses ONLY public `t3 thread start|send|show --json` commands (no internal WS or SQLite).
+- Launches the T3 run, records the dispatch in the relay ledger, spawns a single bounded
+  per-run watcher that exits immediately once that run reaches a terminal status (or is
+  superseded), and returns immediately to the caller with `{taskId, threadId, runId, watcherPid}`.
+- Does NOT run as a persistent global polling daemon; missed runs or crashed watchers are
+  recovered by an external watchdog / periodic job via `t3-lane-relay reconcile`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from notify_relay import (  # noqa: E402
+    NotifyRelayController,
+    default_t3_show_runner,
+    resolve_relay_config,
+    resolve_t3_bin,
+)
+
+
+def _run_t3_dispatch(cmd: list[str]) -> dict[str, Any]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"t3 dispatch failed: {err}")
+    parsed = json.loads(proc.stdout)
+    if not isinstance(parsed, dict):
+        raise ValueError("unexpected non-object output from t3 dispatch")
+    return parsed
+
+
+def spawn_detached_watcher(
+    *,
+    task_id: str,
+    thread_id: str,
+    run_id: str,
+    max_sec: int,
+) -> int:
+    cfg = resolve_relay_config()
+    log_dir = cfg["logsDir"]
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_path = log_dir / "relay-watch.log"
+    py = sys.executable
+    script = str(Path(__file__).resolve())
+    cmd = [
+        py,
+        script,
+        "watch",
+        "--task-id",
+        task_id,
+        "--thread-id",
+        thread_id,
+        "--run-id",
+        run_id,
+        "--max-sec",
+        str(max_sec),
+    ]
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("MUSEGADGET_SDK_TOKEN", "MUSE_RELAY_SDK_TOKEN")}
+    with log_path.open("a", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+            close_fds=True,
+            env=clean_env,
+        )
+    return proc.pid
+
+
+def watch_single_run(
+    *,
+    task_id: str,
+    thread_id: str,
+    run_id: str,
+    max_sec: int,
+    ctrl: NotifyRelayController | None = None,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+) -> dict[str, Any]:
+    ctrl = ctrl or NotifyRelayController()
+    deadline = clock_fn() + max(1, max_sec)
+    intervals = [3.0, 5.0, 10.0, 15.0]
+    step = 0
+    consecutive_errors = 0
+
+    while clock_fn() < deadline:
+        if ctrl.is_run_superseded(run_id):
+            return {"ok": True, "outcome": "watcher_exited_superseded", "taskId": task_id, "runId": run_id}
+
+        res = ctrl.verify_and_relay(
+            task_id=task_id,
+            thread_id=thread_id,
+            run_id=run_id,
+            source="dispatch_watcher",
+        )
+        outcome = res.get("outcome")
+
+        if outcome == "deferred_still_running":
+            consecutive_errors = 0
+            wait_s = intervals[min(step, len(intervals) - 1)]
+            step += 1
+            remaining = deadline - clock_fn()
+            if remaining <= 0:
+                break
+            sleep_fn(min(wait_s, remaining))
+            continue
+
+        if outcome in ("retry_waiting", "retry_backoff_active"):
+            next_at = res.get("nextRetryAt")
+            delay = max(1.0, float(next_at) - time.time()) if next_at else 5.0
+            remaining = deadline - clock_fn()
+            if remaining <= 0:
+                break
+            sleep_fn(min(delay, remaining, 30.0))
+            continue
+
+        if outcome == "t3_query_failed":
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                return {
+                    "ok": False,
+                    "outcome": "watcher_aborted_t3_errors",
+                    "error": res.get("error"),
+                    "taskId": task_id,
+                    "runId": run_id,
+                }
+            sleep_fn(min(10.0, max(1.0, deadline - clock_fn())))
+            continue
+
+        return res
+
+    return {
+        "ok": False,
+        "outcome": "watcher_timeout_hand_off_to_watchdog",
+        "taskId": task_id,
+        "runId": run_id,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = resolve_relay_config()
+    ap = argparse.ArgumentParser(description="T3 public-CLI dispatch wrapper & per-run terminal watcher")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for action in ("start", "send"):
+        p = sub.add_parser(action, help=f"Dispatch a T3 run via `t3 thread {action}` and track to terminal status")
+        p.add_argument("--task-id", required=True)
+        if action == "start":
+            p.add_argument("--project", required=True, help="Project / workspace directory")
+        else:
+            p.add_argument("--thread-id", required=True, help="Existing T3 threadId (e.g. mcp:...)")
+            p.add_argument("--work-dir", default="", help="Working directory for PROGRESS.md/artifact check")
+        p.add_argument("--prompt", required=True, help="Prompt text to send to the lane")
+        p.add_argument("--provider", default="", help="Expected providerInstanceId (e.g. claudeAgent, codex, antigravity)")
+        p.add_argument("--model", default="", help="Expected model identifier")
+        p.add_argument("--origin", default="main", help="Original requester channel/chat reference")
+        p.add_argument("--progress", default="", help="Expected PROGRESS.md path")
+        p.add_argument("--revision", default="r1", help="Dispatch revision identifier")
+        p.add_argument("--max-sec", type=int, default=cfg["watchMaxSec"])
+        p.add_argument("--no-watch", action="store_true", help="Register dispatch without spawning detached watcher")
+
+    pw = sub.add_parser("watch", help="Watch a single dispatched run until terminal status, then exit")
+    pw.add_argument("--task-id", required=True)
+    pw.add_argument("--thread-id", required=True)
+    pw.add_argument("--run-id", required=True)
+    pw.add_argument("--max-sec", type=int, default=cfg["watchMaxSec"])
+
+    args = ap.parse_args(argv)
+    ctrl = NotifyRelayController()
+
+    if args.cmd == "watch":
+        res = watch_single_run(
+            task_id=args.task_id,
+            thread_id=args.thread_id,
+            run_id=args.run_id,
+            max_sec=args.max_sec,
+            ctrl=ctrl,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    t3 = resolve_t3_bin()
+    if args.cmd == "start":
+        work_dir = str(Path(args.project).expanduser().resolve())
+        cmd = [t3, "thread", "start", work_dir, args.prompt, "--json"]
+        if args.provider:
+            cmd.extend(["--provider", args.provider])
+        if args.model:
+            cmd.extend(["--model", args.model])
+    else:
+        work_dir = str(Path(args.work_dir).expanduser().resolve()) if args.work_dir else ""
+        cmd = [t3, "thread", "send", args.thread_id, args.prompt, "--json"]
+        if args.provider:
+            cmd.extend(["--provider", args.provider])
+        if args.model:
+            cmd.extend(["--model", args.model])
+
+    try:
+        dispatched = _run_t3_dispatch(cmd)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+    thread_id = str(dispatched.get("threadId") or getattr(args, "thread_id", "") or "")
+    run_id = str(dispatched.get("runId") or dispatched.get("latestRunId") or "")
+    provider = args.provider or str(dispatched.get("providerInstanceId") or "")
+    model = args.model or str(dispatched.get("model") or "")
+
+    if thread_id and (not run_id or not provider or not model):
+        try:
+            shown = default_t3_show_runner(thread_id)
+            run_id = run_id or str(shown.get("latestRunId") or "")
+            provider = provider or str(shown.get("providerInstanceId") or "")
+            model = model or str(shown.get("model") or "")
+        except Exception:
+            pass
+
+    if not thread_id or not run_id:
+        print(
+            json.dumps(
+                {"ok": False, "error": "missing_thread_or_run_id_from_t3_dispatch", "raw": dispatched},
+                ensure_ascii=False,
+            )
+        )
+        return 1
+
+    reg = ctrl.register_dispatch(
+        task_id=args.task_id,
+        thread_id=thread_id,
+        run_id=run_id,
+        assigned_provider=provider,
+        assigned_model=model,
+        origin_channel=args.origin,
+        work_dir=work_dir,
+        progress_path=args.progress,
+        revision=args.revision,
+    )
+    if not reg.get("ok"):
+        print(json.dumps(reg, ensure_ascii=False))
+        return 1
+
+    watcher_pid = None
+    if not args.no_watch:
+        watcher_pid = spawn_detached_watcher(
+            task_id=args.task_id,
+            thread_id=thread_id,
+            run_id=run_id,
+            max_sec=args.max_sec,
+        )
+        ctrl.set_watcher_pid(run_id, watcher_pid)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "taskId": args.task_id,
+                "threadId": thread_id,
+                "runId": run_id,
+                "assignedProvider": provider,
+                "assignedModel": model,
+                "revision": args.revision,
+                "supersededRunId": reg.get("supersededRunId"),
+                "watcherPid": watcher_pid,
+                "ledgerPath": str(ctrl.ledger.path),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
