@@ -105,9 +105,9 @@ export PATH="$HOME/.local/bin:$PATH"
 muse-relay setup
 ```
 
-> 通知先の専用サイドチャット ID を初回から指定したい場合（既定は `t3-lane-notify`、`~/.muse-relay/config.json` に永続保存）：
+> 専用サイドチャットの UUID を自動生成せず既存の Muse サイドチャット UUID 等を指定したい場合（`~/.muse-relay/config.json` に永続保存）：
 > ```bash
-> muse-relay setup --notify-session "<side-chat-session-id>"
+> muse-relay setup --notify-session "<side-chat-uuid>"
 > ```
 > ペアリングのみ先に行い、テスト送信を行わない場合：
 > ```bash
@@ -216,7 +216,7 @@ t3-lane-relay reconcile --dry-run
 | `logsDir` | `MUSE_RELAY_LOGS_DIR` | `~/.muse-relay/logs` | LaunchAgent・ウォッチャーログ出力先（`0700`） |
 | `keychainService` | `MUSE_RELAY_KEYCHAIN_SERVICE` | `local.muse-notify-relay.sdk-token` | macOS Keychain サービス名（既定のトークン保管先） |
 | `sdkTokenEnvFile` | `MUSE_RELAY_ENV_FILE` | `""`（無効） | 任意オプトイン `0600` env ファイルのパス |
-| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `t3-lane-notify` | 通知専用の固定サイドチャット ID（空なら送信拒否） |
+| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""`（初回 install/setup 時に UUIDv4 を自動生成） | 通知専用の固定サイドチャット UUID（Muse VM は UUID 形式を要求。未設定・不正形式は fail-closed で拒否） |
 | `notifyRelay.t3Bin` | `T3_BIN` | `t3` | 公開 `t3` CLI のパス |
 | `notifyRelay.maxRetryAttempts` | — | `3` | 初回を含む送信試行の上限回数 |
 | `notifyRelay.retryBaseSec` | — | `5` | 指数バックオフの基準秒数（5s → 10s） |
@@ -251,16 +251,17 @@ t3-lane-relay reconcile --dry-run
 ### 実機で検証済み（2026-12-29）
 - macOS（`ble=MG-mac`）と iPhone 版 Muse アプリ間の初回 BLE ペアリング完了（Wi-Fi 画面は `macOS-Network` を選択し、ダミーパスワードで通過）
 - ペアリング完了後の常駐 LaunchAgent による Muse VM への外向き WSS/Noise 接続確認（`muse-relay status` で `Paired: yes` / `State: connected` / SDK トークン `keychain_fd` 読込を確認、`muse-relay verify --live` の `live_connection` は OK）
+- `muse-relay verify --live` による専用 UUID サイドチャットへの定型通知（`[MUSE-RELAY-EVENT] ref=evt-... status=完了`）の配達完了（`live_relay_delivery`: `outcome=sent_acked`、HTTP 200・受理 `messageId` 返却、`dupSuppressed=true`、`showOk=true`、`reconcileOk=true`）
 
 ### 自動テスト・前段チェックで検証済み
 - 署名済み `MuseRelayKeychainHelper.app` の Keychain 自己専用 ACL、読戻し検証、旧平文の安全移行、再ビルド時の ACL 維持、任意 env 上書き、`0644` env ファイル拒否
 - 実 OS プロセスでの `exec-service` 起動（`--sdk-token-fd` 受け渡し、`ps`・ログ・ステータスへのトークン非漏出）
-- `HealthOnlyExecutor` による `system.run` / `file.read` / `file.write` 遮断と、`notify-relay.sock` の任意本文・宛先上書き拒否および fail-closed 挙動
-- `t3 thread show --json` とローカル成果物の独立照合、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、回数上限付き再送、`reconcile --dry-run`
+- `HealthOnlyExecutor` による `system.run` / `file.read` / `file.write` 遮断と、`notify-relay.sock` の任意本文・宛先上書き拒否、`sessionId` UUID 検証および fail-closed 挙動
+- `t3 thread show --json` とローカル成果物の独立照合、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、恒久 4xx の即時 `rejected_permanent` 化、一時障害の回数上限付き再送、`reconcile --dry-run`
 - 隔離新規ホーム環境での `install.sh` / `setup --dry-run`、模擬ペアリング完了からの `--wait-for-pairing` → `--live` 自動検証、および `audit:dist` 配布監査
 
 ### 未検証（残る手順 4 の実機検証項目）
-- 専用サイドチャットへの定型通知の配達完了（2026-12-29 時点の `verify --live` では `live_relay_delivery` が `retry_waiting` / `rejected_by_muse` となり未確認。Muse VM 側が `session_id` に UUID 形式を要求し、既定値 `t3-lane-notify` のような非 UUID スラッグを拒否するため）、Muse アシスタントの自動起動、および元の依頼先チャットへの報告到達
+- 専用サイドチャット側での Muse アシスタント自動起動、および元の依頼先チャットへの報告到達
 - ペアリング端末を自宅に置いたまま／スリープ・電源オフにした状態での外出先（携帯回線・Bluetooth オフ・画面ロック中）の受信・プッシュ通知到達・端末間同期
 - 長時間放置後やネットワーク断復帰後の自動再接続挙動（なお現行仕様では、接続復帰を契機に未送信分を一括即時再送する処理はなく、単発ウォッチャーの再試行または定期 `reconcile` による回収となります）
 - iPad 版 Muse アプリでの初回登録 UI・Developer mode 対応・再起動後の許可保持

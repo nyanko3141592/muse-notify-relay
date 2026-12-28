@@ -106,9 +106,9 @@ export PATH="$HOME/.local/bin:$PATH"
 muse-relay setup
 ```
 
-> To set a custom dedicated side-chat session ID up front (default: `t3-lane-notify`, persisted in `~/.muse-relay/config.json`):
+> To use a specific Muse side-chat UUID up front instead of auto-generating a fresh UUIDv4 into `~/.muse-relay/config.json`:
 > ```bash
-> muse-relay setup --notify-session "<side-chat-session-id>"
+> muse-relay setup --notify-session "<side-chat-uuid>"
 > ```
 > To complete registration without sending a live verification notification yet:
 > ```bash
@@ -217,7 +217,7 @@ Store persistent user settings outside the repository in `~/.muse-relay/config.j
 | `logsDir` | `MUSE_RELAY_LOGS_DIR` | `~/.muse-relay/logs` | LaunchAgent and watcher log directory (`0700`) |
 | `keychainService` | `MUSE_RELAY_KEYCHAIN_SERVICE` | `local.muse-notify-relay.sdk-token` | macOS Keychain service name (default token store) |
 | `sdkTokenEnvFile` | `MUSE_RELAY_ENV_FILE` | `""` (disabled) | Optional opt-in `0600` env file path |
-| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `t3-lane-notify` | Fixed destination side-chat ID (fail-closed if empty) |
+| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""` (auto-generated UUIDv4 on first install/setup) | Fixed destination side-chat UUID (Muse VM requires UUID format; fail-closed if unset or invalid) |
 | `notifyRelay.t3Bin` | `T3_BIN` | `t3` | Path to public `t3` CLI |
 | `notifyRelay.maxRetryAttempts` | — | `3` | Max send attempts including initial try |
 | `notifyRelay.retryBaseSec` | — | `5` | Exponential backoff base in seconds (5s → 10s) |
@@ -252,16 +252,17 @@ To avoid overstating readiness, live hardware results, automated coverage, and r
 ### Verified on live hardware (2026-12-29)
 - End-to-end initial BLE pairing on macOS (`ble=MG-mac`) with the iPhone Muse app, passing the Wi-Fi step via `macOS-Network` (dummy password accepted without validation)
 - Post-pairing LaunchAgent connection to the live Muse VM over outbound WSS/Noise (`muse-relay status`: `Paired: yes`, `State: connected`, SDK token loaded via `keychain_fd`) and `muse-relay verify --live` passing `live_connection`
+- Live end-to-end delivery of a fixed-template alert (`[MUSE-RELAY-EVENT] ref=evt-... status=完了`) into a dedicated UUID side chat via `muse-relay verify --live` (`live_relay_delivery`: `outcome=sent_acked`, HTTP 200 with acknowledged `messageId`, `dupSuppressed=true`, `showOk=true`, `reconcileOk=true`)
 
 ### Verified via automated tests & preflight checks
 - Signed `MuseRelayKeychainHelper.app` Keychain self-only ACL, read-back verification, safe legacy plaintext migration, ACL preservation across rebuild checks, optional env overrides, and `0644` env file rejection
 - Real OS process launch via `exec-service` (`--sdk-token-fd` delivery, zero leakage in `ps`, logs, or status responses)
-- `HealthOnlyExecutor` blocking of `system.run` / `file.read` / `file.write`, plus `notify-relay.sock` rejection of arbitrary text / destination overrides and fail-closed behavior
-- Independent `t3 thread show --json` + local artifact verification, false-completion override, missing-evidence downgrade, deduplication, non-resend on `send_unknown`, bounded retries, and `reconcile --dry-run`
+- `HealthOnlyExecutor` blocking of `system.run` / `file.read` / `file.write`, plus `notify-relay.sock` rejection of arbitrary text / destination overrides, UUID validation of `sessionId`, and fail-closed behavior
+- Independent `t3 thread show --json` + local artifact verification, false-completion override, missing-evidence downgrade, deduplication, non-resend on `send_unknown`, immediate `rejected_permanent` handling for permanent 4xx errors, bounded retries for transient errors, and `reconcile --dry-run`
 - Fresh isolated-HOME install & `setup --dry-run`, simulated `--wait-for-pairing` → `--live` auto-verification, and `audit:dist` distribution safety checks
 
 ### Not Yet Verified (remaining Step 4 live checks)
-- Live delivery of the fixed-template alert into the dedicated side chat (`live_relay_delivery` returned `retry_waiting` / `rejected_by_muse` during 2026-12-29 checks because the Muse VM requires a UUID-formatted `session_id` rather than a non-UUID slug such as the current default `t3-lane-notify`; delivery completion, automatic wake-up of the Muse assistant, and reporting back to the original requester chat are not yet confirmed)
+- Automatic wake-up of the Muse assistant in the dedicated side chat and reporting back to the original requester chat
 - Away-from-home delivery (cellular network, Bluetooth off, locked phone) while the pairing device is left at home, sleeping, or powered off, as well as cross-device sync and push notifications
 - Long-idle reconnection and network-drop recovery behavior *(note: the current implementation does not auto-flush all pending events immediately upon reconnect; pending events are recovered on the next watcher retry or periodic `reconcile`)*
 - iPad Muse app pairing UI, Developer mode availability, and permission persistence across restarts

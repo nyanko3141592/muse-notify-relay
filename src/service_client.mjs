@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import { helperEnvForConfig } from "./config.mjs";
+import { helperEnvForConfig, isValidSessionId } from "./config.mjs";
 
 export function relaySocketRpc(socketPath, payload, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
@@ -81,6 +81,8 @@ export async function probeRelayService(cfg, { timeoutMs = 1500 } = {}) {
   const kc = probeKeychainStatus(cfg);
 
   if (!socketPath || !fs.existsSync(socketPath)) {
+    const rawSid = String(cfg?.notifyRelay?.sessionId || "").trim();
+    const validSid = isValidSessionId(rawSid);
     return {
       available: false,
       connected: false,
@@ -93,8 +95,9 @@ export async function probeRelayService(cfg, { timeoutMs = 1500 } = {}) {
       plaintextSdkTokenPresent: Boolean(kc.plaintextFilePresent),
       museName: null,
       notifySocketPath: socketPath,
-      notifySessionId: cfg?.notifyRelay?.sessionId || "",
-      notifySessionConfigured: Boolean(cfg?.notifyRelay?.sessionId),
+      notifySessionId: validSid ? rawSid : null,
+      notifySessionConfigured: validSid,
+      notifySessionProblem: validSid ? null : rawSid ? "invalid_notify_session_id_format (UUID required)" : "notify_session_id_not_configured",
       reason: "socket_not_found",
     };
   }

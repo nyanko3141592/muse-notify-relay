@@ -27,6 +27,8 @@ const PROJECT_ROOT = cfg.resolved.projectRoot;
 const PY = cfg.resolved.venvPython;
 const KC_HELPER = cfg.resolved.keychainHelper;
 
+const TEST_SESSION_UUID = "11111111-1111-4111-8111-111111111111";
+
 function runOrThrow(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: "utf8", ...opts });
   if (r.status !== 0) {
@@ -164,7 +166,7 @@ function testRealExecServiceProcess() {
       MUSEGADGET_STATE_DIR: stateDir,
       MUSE_RELAY_STATE_DIR: stateDir,
       MUSE_RELAY_SOCKET: notifySock,
-      MUSE_RELAY_SESSION_ID: "t3-lane-notify",
+      MUSE_RELAY_SESSION_ID: TEST_SESSION_UUID,
       MUSE_KEYCHAIN_TEST_SERVICE: mode === "keychain_fd" ? testSvc : `${testSvc}-empty`,
     };
     delete env.MUSE_RELAY_SDK_TOKEN;
@@ -277,11 +279,20 @@ class FakeLinkSession:
         self.registered_at = time.monotonic()
         self.muse_name = "TestMuseAssistant"
         self.sent = []
+        self.next_reply = None
 
     async def send_chat(self, message, session_id=None, device=None):
         await asyncio.sleep(0.01)
         self.sent.append({"message": message, "session_id": session_id, "device": device})
-        return {"ok": True, "message_id": f"user-msg-{len(self.sent)}"}
+        if self.next_reply is not None:
+            reply = self.next_reply
+            self.next_reply = None
+            return reply
+        return {
+            "ok": True,
+            "status": 200,
+            "response": {"ok": True, "result": {"message_id": f"user-msg-{len(self.sent)}"}},
+        }
 
 
 async def rpc_unix(sock_path: Path, payload: dict) -> dict:
@@ -303,13 +314,14 @@ async def run_async_tests():
         notify_sock = tmp / "notify-relay.sock"
 
         ident = mg_identity.load_or_create()
+        test_sid = ${JSON.stringify(TEST_SESSION_UUID)}
         svc = MuseRelayService(
             identity=ident,
             executor=HealthOnlyExecutor(Account.current()),
             sdk_token=DUMMY_TOKEN,
             sdk_token_source="keychain_fd",
             display_name="MuseRelay-Test",
-            notify_session_id="t3-lane-notify",
+            notify_session_id=test_sid,
             notify_socket_path=notify_sock,
         )
         fake_session = FakeLinkSession()
@@ -339,7 +351,8 @@ async def run_async_tests():
             })
             assert r3["ok"] is False and "forbidden_fields" in r3["error"]
 
-            # Valid verified event delivers strictly fixed template to fixed side-chat
+            # Valid verified event delivers strictly fixed template to fixed side-chat UUID
+            # and extracts messageId from LinkSession.send_chat()'s nested response.result.message_id
             n_res = await rpc_unix(notify_sock, {
                 "op": "send_verified_event",
                 "eventRefId": "evt-20261225-112233445566",
@@ -347,13 +360,32 @@ async def run_async_tests():
                 "dedupKey": "dk-valid0001",
             })
             assert n_res["ok"] is True and n_res["deliveryState"] == "sent_acked"
-            assert n_res["sessionId"] == "t3-lane-notify"
+            assert n_res["sessionId"] == test_sid
+            assert n_res["messageId"] == "user-msg-1"
+            assert n_res["httpStatus"] == 200
             assert n_res["template"] == "[MUSE-RELAY-EVENT] ref=evt-20261225-112233445566 status=完了"
             assert len(fake_session.sent) == 1
             assert fake_session.sent[0]["device"] is None
-            assert fake_session.sent[0]["session_id"] == "t3-lane-notify"
+            assert fake_session.sent[0]["session_id"] == test_sid
 
-            # Fail-closed when notify_session_id is unset
+            # LinkSession HTTP 400 error details & status are surfaced transparently
+            fake_session.next_reply = {
+                "ok": False,
+                "status": 400,
+                "response": {"ok": False, "error": {"code": "invalid_params", "message": "invalid session_id"}},
+            }
+            n_err = await rpc_unix(notify_sock, {
+                "op": "send_verified_event",
+                "eventRefId": "evt-20261225-223344556677",
+                "category": "完了",
+                "dedupKey": "dk-err00001",
+            })
+            assert n_err["ok"] is False
+            assert n_err["deliveryState"] == "rejected_by_muse"
+            assert n_err["httpStatus"] == 400
+            assert n_err["error"] == "invalid_params: invalid session_id"
+
+            # Fail-closed when notify_session_id is unset OR non-UUID slug
             svc_unset = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, notify_session_id="")
             svc_unset._routable = lambda: fake_session
             res_unset = await svc_unset._dispatch_notify_request({
@@ -363,6 +395,18 @@ async def run_async_tests():
                 "dedupKey": "dk-unsettest01",
             })
             assert res_unset["ok"] is False and res_unset["deliveryState"] == "blocked_no_session_id"
+
+            svc_slug = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, notify_session_id="t3-lane-notify")
+            svc_slug._routable = lambda: fake_session
+            assert svc_slug.notify_session_id is None
+            assert "UUID" in (svc_slug.notify_session_problem or "")
+            res_slug = await svc_slug._dispatch_notify_request({
+                "op": "send_verified_event",
+                "eventRefId": "evt-20261225-999999999998",
+                "category": "完了",
+                "dedupKey": "dk-slugtest01",
+            })
+            assert res_slug["ok"] is False and res_slug["deliveryState"] == "blocked_no_session_id"
 
             # NotifyRelayController + watch_single_run
             work_dir = tmp / "task-work"
@@ -389,9 +433,13 @@ async def run_async_tests():
                 assert set(payload.keys()) == {"op", "eventRefId", "category", "dedupKey"}
                 if rpc_mode["mode"] == "ok":
                     delivered_payloads.append(payload)
-                    return {"ok": True, "deliveryState": "sent_acked", "sessionId": "t3-lane-notify", "messageId": f"msg-{len(delivered_payloads)}"}
+                    return {"ok": True, "deliveryState": "sent_acked", "httpStatus": 200, "sessionId": test_sid, "messageId": f"msg-{len(delivered_payloads)}"}
                 if rpc_mode["mode"] == "send_unknown":
                     return {"ok": False, "deliveryState": "send_unknown", "error": "ack timeout"}
+                if rpc_mode["mode"] == "http_400":
+                    return {"ok": False, "deliveryState": "rejected_by_muse", "httpStatus": 400, "sessionId": test_sid, "error": "invalid_params: invalid session_id"}
+                if rpc_mode["mode"] == "http_503":
+                    return {"ok": False, "deliveryState": "rejected_by_muse", "httpStatus": 503, "sessionId": test_sid, "error": "service_unavailable"}
                 return {"ok": False, "deliveryState": "not_connected", "error": "not connected"}
 
             ctrl = NotifyRelayController(
@@ -508,6 +556,24 @@ async def run_async_tests():
             fake_clock[0] += 30
             assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5")["outcome"] == "pending_watchdog_recovery"
 
+            # Permanent 4xx rejection stops immediately without retry_waiting
+            rpc_mode["mode"] = "http_400"
+            t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:6"
+            ctrl.register_dispatch(task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            perm = ctrl.verify_and_relay(task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6")
+            assert perm["ok"] is False and perm["outcome"] == "rejected_permanent"
+            assert perm["httpStatus"] == 400 and perm["error"] == "invalid_params: invalid session_id"
+            assert perm["nextRetryAt"] is None
+            perm_again = ctrl.verify_and_relay(task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6")
+            assert perm_again["ok"] is False and perm_again["outcome"] == "rejected_permanent"
+
+            # Transient 5xx rejection remains retryable
+            rpc_mode["mode"] = "http_503"
+            t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:7"
+            ctrl.register_dispatch(task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            s503 = ctrl.verify_and_relay(task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7")
+            assert s503["ok"] is False and s503["outcome"] == "retry_waiting" and s503["httpStatus"] == 503
+
             print(json.dumps({
                 "ok": True,
                 "healthOnlyExecutorVerified": True,
@@ -592,7 +658,7 @@ function testFreshEnvironment() {
           import { loadConfig } from "./src/config.mjs";
           const c = loadConfig();
           assert.equal(c.displayName, "MuseRelay-Mac");
-          assert.equal(c.notifyRelay.sessionId, "t3-lane-notify");
+          assert.equal(c.notifyRelay.sessionId, "");
           assert.equal(c.resolved.keychainService, "local.muse-notify-relay.sdk-token");
           assert.equal(c.resolved.sdkTokenEnvFile, "");
           console.log(JSON.stringify({ ok: true, displayName: c.displayName, sessionId: c.notifyRelay.sessionId }));
@@ -618,7 +684,15 @@ function testFreshEnvironment() {
       runOrThrow(path.join(PROJECT_ROOT, "bin", "muse-relay"), ["setup", "--dry-run", "--json"], { env: freshEnv }).stdout.trim()
     );
     assert.equal(setupDry.ok, true);
-    assert.equal(setupDry.plan.notifySessionId, "t3-lane-notify");
+    assert.equal(setupDry.plan.notifySessionId, "");
+    assert.equal(setupDry.plan.willAutoGenerateSessionId, true);
+
+    const badSession = spawnSync(
+      path.join(PROJECT_ROOT, "bin", "muse-relay"),
+      ["setup", "--notify-session", "not-a-uuid", "--skip-token", "--skip-pair", "--skip-verify"],
+      { env: freshEnv, encoding: "utf8" }
+    );
+    assert.notEqual(badSession.status, 0, "setup must reject non-UUID --notify-session");
 
     runOrThrow(
       "bash",
@@ -677,7 +751,7 @@ class MockSession:
         self.sent = []
     async def send_chat(self, message, session_id=None, device=None):
         self.sent.append({"message": message, "session_id": session_id, "device": device})
-        return {"ok": True, "message_id": f"live-msg-{len(self.sent)}"}
+        return {"ok": True, "status": 200, "response": {"ok": True, "result": {"message_id": f"live-msg-{len(self.sent)}"}}}
 
 async def main():
     ident = mg_identity.load_or_create()
@@ -687,7 +761,7 @@ async def main():
         sdk_token=DUMMY_TOKEN,
         sdk_token_source="keychain_fd",
         display_name="MuseRelay-Mac",
-        notify_session_id="t3-lane-notify",
+        notify_session_id=${JSON.stringify(TEST_SESSION_UUID)},
         notify_socket_path=Path(${JSON.stringify(notifySock)}),
     )
     sess = MockSession()
@@ -733,7 +807,7 @@ asyncio.run(main())
       MUSEGADGET_STATE_DIR: stateDir,
       MUSE_RELAY_SOCKET: notifySock,
       MUSE_RELAY_LEDGER: ledgerPath,
-      MUSE_RELAY_SESSION_ID: "t3-lane-notify",
+      MUSE_RELAY_SESSION_ID: TEST_SESSION_UUID,
       T3_BIN: mockT3,
     };
 
@@ -757,7 +831,8 @@ asyncio.run(main())
     assert.equal(out.mode, "wait_and_live");
     assert.equal(out.preflight.ok, true);
     assert.equal(out.live.ok, true);
-    assert.equal(out.live.sessionId, "t3-lane-notify");
+    assert.equal(out.live.sessionId, TEST_SESSION_UUID);
+    assert.equal(out.live.messageId, "live-msg-1");
     assert.ok(out.live.eventRefId && out.live.eventRefId.startsWith("evt-"));
     assert.equal(fs.existsSync(reportPath), true);
 

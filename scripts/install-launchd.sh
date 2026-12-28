@@ -25,9 +25,19 @@ if [[ ! -x "$KC_HELPER" ]]; then
 fi
 
 eval "$(cd "$PROJECT_DIR" && "$NODE_BIN" --input-type=module -e '
-  import { loadConfig } from "./src/config.mjs";
+  import { generateSessionId, isValidSessionId, loadConfig, saveUserSessionId } from "./src/config.mjs";
   const cfg = loadConfig();
   const nr = cfg.notifyRelay || {};
+  let sessionId = String(nr.sessionId || "").trim();
+  if (!sessionId && process.env.MUSE_RELAY_SESSION_ID === undefined && process.env.MUSE_RELAY_IGNORE_LOCAL_CONFIG !== "1") {
+    sessionId = generateSessionId();
+    const savedPath = saveUserSessionId(cfg.resolved.userConfigPath, sessionId);
+    console.error(`Generated dedicated side-chat UUID "${sessionId}" and saved to ${savedPath}`);
+  } else if (sessionId && !isValidSessionId(sessionId)) {
+    console.error(
+      `Warning: notifyRelay.sessionId ("${sessionId}") is not a valid UUID; Muse VM requires a UUID-formatted session_id. Run: muse-relay setup --notify-session <uuid> (or muse-relay setup to auto-generate one).`
+    );
+  }
   console.log("STATE_DIR=" + JSON.stringify(cfg.resolved.stateDir));
   console.log("SOCKET_PATH=" + JSON.stringify(cfg.resolved.socketPath));
   console.log("LEDGER_PATH=" + JSON.stringify(cfg.resolved.ledgerPath));
@@ -35,7 +45,7 @@ eval "$(cd "$PROJECT_DIR" && "$NODE_BIN" --input-type=module -e '
   console.log("DISPLAY_NAME=" + JSON.stringify(cfg.displayName || "MuseRelay-Mac"));
   console.log("KEYCHAIN_SERVICE=" + JSON.stringify(cfg.resolved.keychainService));
   console.log("SDK_TOKEN_ENV_FILE=" + JSON.stringify(cfg.resolved.sdkTokenEnvFile || ""));
-  console.log("NOTIFY_SESSION_ID=" + JSON.stringify(nr.sessionId || ""));
+  console.log("NOTIFY_SESSION_ID=" + JSON.stringify(sessionId));
 ')"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$STATE_DIR" "$(dirname "$SOCKET_PATH")" "$LOGS_DIR"

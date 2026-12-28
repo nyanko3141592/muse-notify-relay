@@ -36,7 +36,9 @@ from musegadget.service import Service
 log = logging.getLogger("muse_notify_relay.service")
 
 RESTRICTED_BUILTINS = frozenset({"system.run", "file.read", "file.write"})
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_SESSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _EVENT_REF_RE = re.compile(r"^evt-[A-Za-z0-9_-]{8,64}$")
 _DEDUP_KEY_RE = re.compile(r"^[A-Za-z0-9:._-]{8,160}$")
 _ALLOWED_NOTIFY_CATEGORIES = frozenset({"完了", "停止", "失敗"})
@@ -149,6 +151,55 @@ def format_fixed_notify_template(event_ref_id: str, category: str) -> str:
     return f"[MUSE-RELAY-EVENT] ref={event_ref_id} status={category}"
 
 
+def _extract_muse_error(ack: object) -> str:
+    """Extract a sanitized, human-readable error description from LinkSession.send_chat()."""
+    if not isinstance(ack, dict):
+        return "unknown_muse_error"
+
+    top_err = ack.get("error")
+    if isinstance(top_err, str) and top_err.strip():
+        return top_err.strip()[:300]
+    if isinstance(top_err, dict):
+        parts = [str(top_err.get(k)).strip() for k in ("code", "message") if top_err.get(k)]
+        if parts:
+            return ": ".join(parts)[:300]
+
+    resp = ack.get("response")
+    if isinstance(resp, dict):
+        resp_err = resp.get("error")
+        if isinstance(resp_err, dict):
+            parts = [str(resp_err.get(k)).strip() for k in ("code", "message") if resp_err.get(k)]
+            if parts:
+                return ": ".join(parts)[:300]
+        elif isinstance(resp_err, str) and resp_err.strip():
+            return resp_err.strip()[:300]
+        resp_msg = resp.get("message")
+        if isinstance(resp_msg, str) and resp_msg.strip():
+            return resp_msg.strip()[:300]
+    elif isinstance(resp, str) and resp.strip():
+        return resp.strip()[:300]
+
+    status = ack.get("status")
+    if isinstance(status, int):
+        return f"http_{status}"
+    return "unknown_muse_error"
+
+
+def _extract_muse_message_id(ack: object) -> str | None:
+    """Extract the acknowledged user message ID from LinkSession.send_chat() response shapes."""
+    if not isinstance(ack, dict):
+        return None
+    resp = ack.get("response") if isinstance(ack.get("response"), dict) else {}
+    resp_result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+    ack_result = ack.get("result") if isinstance(ack.get("result"), dict) else {}
+    for container in (resp_result, resp, ack_result, ack):
+        for key in ("message_id", "reply_to_message_id", "id"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 class HealthOnlyExecutor(Executor):
     """Minimal read-only executor blocking all remote shell/file commands."""
 
@@ -186,7 +237,7 @@ class MuseRelayService(Service):
             self.notify_session_problem: str | None = None
         elif raw_notify_sid:
             self.notify_session_id = None
-            self.notify_session_problem = "invalid_notify_session_id_format"
+            self.notify_session_problem = "invalid_notify_session_id_format (UUID required)"
         else:
             self.notify_session_id = None
             self.notify_session_problem = "notify_session_id_not_configured"
@@ -383,22 +434,43 @@ class MuseRelayService(Service):
                         "sessionId": target_session_id,
                     }
 
-                if not isinstance(ack, dict) or not ack.get("ok"):
-                    return {
+                resp_body = ack.get("response") if isinstance(ack, dict) else None
+                http_status = ack.get("status") if isinstance(ack, dict) and isinstance(ack.get("status"), int) else None
+                ack_rejected = (
+                    not isinstance(ack, dict)
+                    or not ack.get("ok")
+                    or (isinstance(resp_body, dict) and resp_body.get("ok") is False)
+                )
+                if ack_rejected:
+                    err_detail = _extract_muse_error(ack)
+                    log.warning(
+                        "Muse rejected relay event ref=%s session=%s status=%s error=%s",
+                        event_ref_id,
+                        target_session_id,
+                        http_status,
+                        err_detail,
+                    )
+                    reply = {
                         "ok": False,
                         "deliveryState": "rejected_by_muse",
-                        "error": (ack.get("error") if isinstance(ack, dict) else "unknown_muse_error"),
+                        "error": err_detail,
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
                     }
+                    if http_status is not None:
+                        reply["httpStatus"] = http_status
+                    return reply
 
                 self._notify_sent_count += 1
-                msg_id = (
-                    ack.get("message_id")
-                    or ack.get("id")
-                    or (ack.get("result", {}).get("message_id") if isinstance(ack.get("result"), dict) else None)
+                msg_id = _extract_muse_message_id(ack)
+                log.info(
+                    "delivered verified event ref=%s session=%s status=%s message_id=%s",
+                    event_ref_id,
+                    target_session_id,
+                    http_status,
+                    msg_id or "-",
                 )
-                return {
+                reply = {
                     "ok": True,
                     "deliveryState": "sent_acked",
                     "eventRefId": event_ref_id,
@@ -407,6 +479,9 @@ class MuseRelayService(Service):
                     "messageId": msg_id,
                     "template": fixed_body,
                 }
+                if http_status is not None:
+                    reply["httpStatus"] = http_status
+                return reply
         finally:
             self._notify_inflight -= 1
 

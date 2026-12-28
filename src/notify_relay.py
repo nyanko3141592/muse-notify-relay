@@ -678,6 +678,20 @@ class NotifyRelayController:
                         "category": existing["category"],
                         "deliveryState": dstate,
                     }
+                if dstate in ("rejected_permanent", "blocked_no_session_id"):
+                    out = {
+                        "ok": False,
+                        "outcome": dstate,
+                        "eventRefId": event_ref_id,
+                        "dedupKey": dedup_key,
+                        "category": existing["category"],
+                        "deliveryState": dstate,
+                        "sessionId": existing["delivery"].get("sessionId"),
+                        "error": existing["delivery"].get("lastError"),
+                    }
+                    if existing["delivery"].get("lastHttpStatus") is not None:
+                        out["httpStatus"] = existing["delivery"]["lastHttpStatus"]
+                    return out
                 if dstate == "pending_watchdog_recovery" or existing["delivery"]["attempts"] >= existing["delivery"]["maxAttempts"]:
                     return {
                         "ok": True,
@@ -735,6 +749,7 @@ class NotifyRelayController:
                         "maxAttempts": self.max_retry_attempts,
                         "nextRetryAt": None,
                         "lastError": None,
+                        "lastHttpStatus": None,
                         "sentAt": None,
                         "sessionId": None,
                         "museMessageId": None,
@@ -785,9 +800,12 @@ class NotifyRelayController:
                 delivery["sessionId"] = rpc_res.get("sessionId")
                 delivery["museMessageId"] = rpc_res.get("messageId")
                 delivery["lastError"] = None
+                delivery["lastHttpStatus"] = (
+                    rpc_res.get("httpStatus") if isinstance(rpc_res.get("httpStatus"), int) else 200
+                )
                 delivery["nextRetryAt"] = None
                 self.ledger.save(data)
-                return {
+                out = {
                     "ok": True,
                     "outcome": "sent_acked",
                     "eventRefId": event_ref_id,
@@ -797,15 +815,32 @@ class NotifyRelayController:
                     "messageId": delivery["museMessageId"],
                     "attempts": delivery["attempts"],
                 }
+                if delivery["lastHttpStatus"] is not None:
+                    out["httpStatus"] = delivery["lastHttpStatus"]
+                return out
 
             dstate = str(rpc_res.get("deliveryState") or "send_error")
+            http_status = rpc_res.get("httpStatus") if isinstance(rpc_res.get("httpStatus"), int) else None
             delivery["lastError"] = str(rpc_res.get("error") or dstate)
+            delivery["lastHttpStatus"] = http_status
+            if rpc_res.get("sessionId"):
+                delivery["sessionId"] = rpc_res.get("sessionId")
+
+            is_permanent_4xx = (
+                dstate == "rejected_by_muse"
+                and http_status is not None
+                and 400 <= http_status < 500
+                and http_status not in (408, 429)
+            )
 
             if dstate == "send_unknown":
                 delivery["state"] = "send_unknown"
                 delivery["nextRetryAt"] = None
             elif dstate == "blocked_no_session_id":
                 delivery["state"] = "blocked_no_session_id"
+                delivery["nextRetryAt"] = None
+            elif is_permanent_4xx:
+                delivery["state"] = "rejected_permanent"
                 delivery["nextRetryAt"] = None
             elif delivery["attempts"] >= delivery["maxAttempts"]:
                 delivery["state"] = "pending_watchdog_recovery"
@@ -816,17 +851,21 @@ class NotifyRelayController:
                 delivery["nextRetryAt"] = now_epoch + backoff
 
             self.ledger.save(data)
-            return {
+            out = {
                 "ok": False,
                 "outcome": delivery["state"],
                 "eventRefId": event_ref_id,
                 "dedupKey": dedup_key,
                 "category": category,
+                "sessionId": delivery.get("sessionId"),
                 "attempts": delivery["attempts"],
                 "maxAttempts": delivery["maxAttempts"],
                 "nextRetryAt": delivery["nextRetryAt"],
                 "error": delivery["lastError"],
             }
+            if http_status is not None:
+                out["httpStatus"] = http_status
+            return out
 
     def show_event(self, event_ref_id: str) -> dict[str, Any]:
         with self.ledger.locked():

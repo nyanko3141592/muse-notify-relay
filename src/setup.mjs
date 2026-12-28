@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { helperEnvForConfig } from "./config.mjs";
+import { generateSessionId, helperEnvForConfig, isValidSessionId, saveUserSessionId } from "./config.mjs";
 import { probeKeychainStatus, probeRelayService } from "./service_client.mjs";
 
 function sleep(ms) {
@@ -14,21 +14,6 @@ function getFlagValue(args, name, fallback = "") {
     return args[idx + 1];
   }
   return fallback;
-}
-
-function saveUserSessionId(userConfigPath, sessionId) {
-  const dir = path.dirname(userConfigPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  let data = {};
-  if (fs.existsSync(userConfigPath)) {
-    data = JSON.parse(fs.readFileSync(userConfigPath, "utf8"));
-  }
-  data.notifyRelay = data.notifyRelay || {};
-  data.notifyRelay.sessionId = sessionId;
-  fs.writeFileSync(userConfigPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  fs.chmodSync(userConfigPath, 0o600);
-  return userConfigPath;
 }
 
 function runSyncOrFail(cmd, cmdArgs, { env = process.env, label = cmd, silent = false } = {}) {
@@ -61,7 +46,7 @@ Usage:
   muse-relay setup [options]
 
 Options:
-  --notify-session <id>  Save fixed side-chat session ID into ~/.muse-relay/config.json (default: t3-lane-notify)
+  --notify-session <id>  Save fixed side-chat UUID into ~/.muse-relay/config.json (auto-generated UUIDv4 if unset)
   --force-token          Prompt to replace an already-configured Keychain SDK token
   --force-pair           Force CoreBluetooth re-pairing even if already paired
   --skip-token           Skip SDK token registration step
@@ -98,10 +83,16 @@ Options:
     if (!asJson) console.log(msg);
   };
 
+  const configuredSessionId = String(cfg.notifyRelay?.sessionId || "").trim();
+  const hasValidConfiguredSession = isValidSessionId(configuredSessionId);
+  const willAutoGenerateSessionId = !notifySessionOverride && !hasValidConfiguredSession;
+
   const plan = {
     projectRoot: root,
     stateDir: cfg.resolved.stateDir,
-    notifySessionId: notifySessionOverride || cfg.notifyRelay?.sessionId || "",
+    notifySessionId: notifySessionOverride || (hasValidConfiguredSession ? configuredSessionId : ""),
+    willAutoGenerateSessionId,
+    replacingInvalidSessionId: !notifySessionOverride && configuredSessionId && !hasValidConfiguredSession ? configuredSessionId : null,
     defaultTokenStore: `macOS Keychain (${cfg.resolved.keychainService})`,
     optionalEnvOverride: cfg.sdkTokenEnv || "MUSE_RELAY_SDK_TOKEN",
     needsVenv: !fs.existsSync(venvPy),
@@ -109,7 +100,11 @@ Options:
     needsKeychainBuild: !fs.existsSync(kcHelper),
     steps: [
       "ensure_prerequisites",
-      ...(notifySessionOverride ? ["save_notify_session_config"] : []),
+      ...(notifySessionOverride
+        ? ["save_notify_session_config"]
+        : willAutoGenerateSessionId
+          ? ["generate_notify_session_uuid"]
+          : []),
       ...(skipToken ? [] : ["ensure_keychain_token"]),
       "install_and_restart_launchagent",
       ...(skipPair ? [] : ["corebluetooth_pair"]),
@@ -124,7 +119,14 @@ Options:
     } else {
       console.log("=== muse-notify-relay Setup (Dry Run) ===");
       console.log(`State Dir      : ${plan.stateDir}`);
-      console.log(`Notify Session : ${plan.notifySessionId || "(unset)"}`);
+      console.log(
+        `Notify Session : ${
+          plan.notifySessionId ||
+          (plan.replacingInvalidSessionId
+            ? `(auto-generate UUIDv4; replacing non-UUID "${plan.replacingInvalidSessionId}")`
+            : "(auto-generate UUIDv4 on setup)")
+        }`
+      );
       console.log(`Token Storage  : ${plan.defaultTokenStore} (optional override: ${plan.optionalEnvOverride})`);
       console.log(`Build Needed   : venv=${plan.needsVenv}, ble=${plan.needsBleBuild}, keychain=${plan.needsKeychainBuild}`);
       console.log(`Steps          : ${plan.steps.join(" -> ")}`);
@@ -135,12 +137,25 @@ Options:
   log("=== muse-notify-relay Interactive Setup ===");
 
   if (notifySessionOverride) {
-    if (!/^[A-Za-z0-9-]{1,64}$/.test(notifySessionOverride)) {
-      throw new Error(`Invalid --notify-session value "${notifySessionOverride}" (expected ^[A-Za-z0-9-]{1,64}$)`);
+    if (!isValidSessionId(notifySessionOverride)) {
+      throw new Error(
+        `Invalid --notify-session value "${notifySessionOverride}" (Muse VM requires a UUID-formatted session_id, e.g. from uuidgen or an existing Muse side-chat UUID)`
+      );
     }
     const saved = saveUserSessionId(cfg.resolved.userConfigPath, notifySessionOverride);
     baseEnv.MUSE_RELAY_SESSION_ID = notifySessionOverride;
     log(`[0/4] Saved notifyRelay.sessionId="${notifySessionOverride}" to ${saved}`);
+  } else if (willAutoGenerateSessionId) {
+    const generated = generateSessionId();
+    const saved = saveUserSessionId(cfg.resolved.userConfigPath, generated);
+    baseEnv.MUSE_RELAY_SESSION_ID = generated;
+    if (plan.replacingInvalidSessionId) {
+      log(
+        `[0/4] Replaced non-UUID notifyRelay.sessionId="${plan.replacingInvalidSessionId}" with UUIDv4 "${generated}" in ${saved}`
+      );
+    } else {
+      log(`[0/4] Generated dedicated side-chat UUID "${generated}" and saved to ${saved}`);
+    }
   }
 
   if (!fs.existsSync(venvPy)) {

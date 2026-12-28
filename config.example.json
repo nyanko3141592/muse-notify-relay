@@ -8,7 +8,7 @@
   "sdkTokenEnv": "MUSE_RELAY_SDK_TOKEN",
   "sdkTokenEnvFile": "",
   "notifyRelay": {
-    "sessionId": "t3-lane-notify",
+    "sessionId": "",
     "t3Bin": "t3",
     "maxRetryAttempts": 3,
     "retryBaseSec": 5,

@@ -69,7 +69,9 @@ try {
       if (st.bleName || st.nodeId) {
         console.log(`Identity  : node=${st.nodeId || "-"}, ble=${st.bleName || "-"}`);
       }
-      console.log(`Side Chat : ${st.notifySessionId || "UNSET"}`);
+      console.log(
+        `Side Chat : ${st.notifySessionId || "UNSET"}${st.notifySessionProblem ? ` (${st.notifySessionProblem})` : ""}`
+      );
       console.log(`Socket    : ${st.notifySocketPath || cfg.resolved.socketPath}`);
       console.log(`State Dir : ${st.stateDir || cfg.resolved.stateDir}`);
     }

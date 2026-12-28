@@ -1,9 +1,41 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const SESSION_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidSessionId(val) {
+  return typeof val === "string" && SESSION_ID_UUID_RE.test(val.trim());
+}
+
+export function saveUserSessionId(userConfigPath, sessionId) {
+  const trimmed = String(sessionId || "").trim();
+  if (!isValidSessionId(trimmed)) {
+    throw new Error(
+      `Invalid notifyRelay.sessionId "${trimmed}" (Muse VM requires a UUID-formatted session_id)`
+    );
+  }
+  const dir = path.dirname(userConfigPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  let data = {};
+  if (fs.existsSync(userConfigPath)) {
+    data = JSON.parse(fs.readFileSync(userConfigPath, "utf8"));
+  }
+  data.notifyRelay = data.notifyRelay || {};
+  data.notifyRelay.sessionId = trimmed;
+  fs.writeFileSync(userConfigPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  fs.chmodSync(userConfigPath, 0o600);
+  return userConfigPath;
+}
+
+export function generateSessionId() {
+  return crypto.randomUUID();
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);

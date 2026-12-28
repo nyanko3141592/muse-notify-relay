@@ -119,7 +119,7 @@ async function runPreflightChecks() {
   add(
     "resident_service",
     Boolean(relayStatus.available && relayStatus.notifySessionConfigured),
-    `available=${Boolean(relayStatus.available)}, state=${relayStatus.state}, paired=${Boolean(relayStatus.paired)}, connected=${Boolean(relayStatus.connected)}, hasSdkToken=${Boolean(relayStatus.hasSdkToken)} (${relayStatus.sdkTokenSource || "unset"}), notifySession=${relayStatus.notifySessionId || "UNSET"}`,
+    `available=${Boolean(relayStatus.available)}, state=${relayStatus.state}, paired=${Boolean(relayStatus.paired)}, connected=${Boolean(relayStatus.connected)}, hasSdkToken=${Boolean(relayStatus.hasSdkToken)} (${relayStatus.sdkTokenSource || "unset"}), notifySession=${relayStatus.notifySessionId || "UNSET"}${relayStatus.notifySessionProblem ? ` (problem=${relayStatus.notifySessionProblem})` : ""}`,
     { relayStatus }
   );
 
@@ -332,10 +332,13 @@ print(json.dumps({
         liveEventResult = JSON.parse(run.stdout.trim());
         const sentOk = liveEventResult.sent?.ok === true && liveEventResult.sent?.outcome === "sent_acked";
         const dupOk = liveEventResult.dup?.outcome === "duplicate_suppressed";
+        const httpStatusPart =
+          liveEventResult.sent?.httpStatus !== undefined ? `, httpStatus=${liveEventResult.sent.httpStatus}` : "";
+        const errPart = liveEventResult.sent?.error ? `, error=${liveEventResult.sent.error}` : "";
         add(
           "live_relay_delivery",
           sentOk && dupOk && liveEventResult.shownOk && liveEventResult.reconcileOk,
-          `outcome=${liveEventResult.sent?.outcome}, eventRefId=${liveEventResult.sent?.eventRefId || "-"}, sessionId=${liveEventResult.sent?.sessionId || "-"}, messageId=${liveEventResult.sent?.messageId || "-"}, dupSuppressed=${dupOk}, showOk=${liveEventResult.shownOk}, reconcileOk=${liveEventResult.reconcileOk}`,
+          `outcome=${liveEventResult.sent?.outcome}, eventRefId=${liveEventResult.sent?.eventRefId || "-"}, sessionId=${liveEventResult.sent?.sessionId || "-"}, messageId=${liveEventResult.sent?.messageId || "-"}${httpStatusPart}${errPart}, dupSuppressed=${dupOk}, showOk=${liveEventResult.shownOk}, reconcileOk=${liveEventResult.reconcileOk}`,
           { result: liveEventResult }
         );
       } else {
