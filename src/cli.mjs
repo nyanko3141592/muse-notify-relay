@@ -17,9 +17,10 @@ Usage:
   muse-relay status [--json]        Show resident service, Keychain token, pairing, and side-chat status
   muse-relay token [--status|--migrate|--delete] [--from-file <0600>] [--json]
                                     Manage Muse Gadget SDK token in macOS Keychain (default storage)
-  muse-relay pair [--force] [--timeout N] [--json]
+  muse-relay pair [--force] [--timeout N] [--ble-name NAME] [--json]
                                     Open macOS CoreBluetooth pairing window for Muse app
-  muse-relay test-ble [--timeout N] Run Bluetooth LE discovery probe without pairing
+  muse-relay test-ble [--timeout N] [--ble-name NAME]
+                                    Run Bluetooth LE discovery probe without pairing
   muse-relay verify [--live|--wait-for-pairing] [--report <path>] [--json]
                                     Run preflight or post-pairing end-to-end relay verification
   muse-relay install                Install / restart macOS LaunchAgent (preserves Keychain token & pairing)
@@ -115,6 +116,13 @@ try {
     const timeoutIdx = args.indexOf("--timeout");
     const timeoutSec =
       timeoutIdx !== -1 && args[timeoutIdx + 1] ? String(args[timeoutIdx + 1]) : cmd === "test-ble" ? "300" : "600";
+    // The signed helper only forwards a fixed set of pairing arguments.
+    const nameIdx = args.indexOf("--ble-name");
+    if (nameIdx !== -1) {
+      const name = args[nameIdx + 1];
+      if (!name || name.startsWith("--")) throw new Error("--ble-name requires a name");
+      baseEnv.MUSE_RELAY_BLE_NAME = name;
+    }
     const helperArgs = ["exec-pair", "--timeout", timeoutSec];
     if (cmd === "test-ble") helperArgs.push("--probe-only");
     if (flags.has("--force")) helperArgs.push("--force");

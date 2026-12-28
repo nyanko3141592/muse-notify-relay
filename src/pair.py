@@ -32,6 +32,7 @@ from musegadget.pairing import PairingSession
 log = logging.getLogger("muse_notify_relay.pair")
 
 DEFAULT_BLE_APP = Path(__file__).resolve().parent.parent / "build" / "MuseBLEPair.app"
+MACOS_BLE_NAME = "MG-mac"
 ASSUMED_MTU = MAX_PACKET_BYTES + 3
 _SDK_TOKEN_RE = re.compile(r"^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")
 
@@ -368,6 +369,7 @@ def run_pair(
     json_output: bool,
     tcc_wait_s: float,
     sdk_token_fd: int | None = None,
+    ble_name: str | None = None,
 ) -> int:
     state_dir_env = os.environ.get("MUSE_RELAY_STATE_DIR") or os.environ.get("MUSEGADGET_STATE_DIR")
     if state_dir_env:
@@ -411,6 +413,8 @@ def run_pair(
         return 2
 
     ident = identity.load_or_create()
+    if ble_name is None:
+        ble_name = MACOS_BLE_NAME if sys.platform == "darwin" else ident.ble_name
     pairing = PairingSession(
         node_id=ident.setup_node_id,
         device_id=ident.device_id,
@@ -455,7 +459,7 @@ def run_pair(
                 print(f"[ble] {t}: {json.dumps({k: v for k, v in ev.items() if k != 'data_b64'})}", flush=True)
 
     transport = MacOSBleTransport(
-        ident.ble_name,
+        ble_name,
         ble_app=ble_app,
         on_write=lambda pkt: controller.on_write(pkt) if controller else None,
         on_disconnect=lambda: controller.on_disconnect() if controller else None,
@@ -492,12 +496,12 @@ def run_pair(
         if not json_output:
             print(
                 f"\n=== Muse BLE Setup Open (macOS CoreBluetooth) ===\n"
-                f"  BLE Name    : {ident.ble_name}\n"
+                f"  BLE Name    : {ble_name}\n"
                 f"  Node ID     : {ident.setup_node_id}\n"
                 f"  Service UUID: {adv_info.get('service_uuid')}\n"
                 f"  SDK Token   : {'configured' if sdk_token else 'NOT SET (discovery test only)'}\n"
                 f"  Window      : {timeout_s}s\n"
-                f"  Muse App    : Settings > Devices > Developer mode > Allow community devices -> Add Device -> {ident.ble_name}\n"
+                f"  Muse App    : Settings > Devices > Developer mode > Allow community devices -> Add Device -> Select device: {ble_name}\n"
                 f"  (Press Ctrl-C to stop)\n",
                 flush=True,
             )
@@ -509,7 +513,7 @@ def run_pair(
             "ok": False,
             "outcome": "bluetooth_unavailable",
             "authorization": observed["authorization"],
-            "ble_name": ident.ble_name,
+            "ble_name": ble_name,
             "node_id": ident.setup_node_id,
             "error": str(exc),
         }
@@ -528,7 +532,7 @@ def run_pair(
     res = {
         "ok": completed.is_set() or (probe_only and observed["advertising"]),
         "outcome": outcome,
-        "ble_name": ident.ble_name,
+        "ble_name": ble_name,
         "node_id": ident.setup_node_id,
         "has_sdk_token": bool(sdk_token),
         "observed": observed,
@@ -549,11 +553,15 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=600, help="Setup window seconds (default 600)")
     ap.add_argument("--tcc-wait", type=float, default=60.0, help="Seconds to wait for macOS Bluetooth TCC approval")
     ap.add_argument("--probe-only", action="store_true", help="Run BLE discovery probe")
+    ap.add_argument("--ble-name", default=os.environ.get("MUSE_RELAY_BLE_NAME"),
+                    help="Advertised local name (1–8 UTF-8 bytes, macOS default: MG-mac)")
     ap.add_argument("--ble-app", type=Path, default=DEFAULT_BLE_APP, help="Path to MuseBLEPair.app")
     ap.add_argument("--sdk-token-fd", type=int, default=None, help="Private pipe FD from MuseRelayKeychainHelper")
     ap.add_argument("--json", action="store_true", help="Output result as JSON")
     ap.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = ap.parse_args()
+    if args.ble_name is not None and not 1 <= len(args.ble_name.encode("utf-8")) <= 8:
+        ap.error("--ble-name must be 1–8 UTF-8 bytes")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -564,6 +572,7 @@ def main() -> int:
         timeout_s=max(1, args.timeout),
         probe_only=args.probe_only,
         ble_app=args.ble_app,
+        ble_name=args.ble_name,
         json_output=args.json,
         tcc_wait_s=args.tcc_wait,
         sdk_token_fd=args.sdk_token_fd,

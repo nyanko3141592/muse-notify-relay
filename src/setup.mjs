@@ -201,16 +201,17 @@ Options:
     `      Service ready: pid=${st.pid || "-"}, token=${st.hasSdkToken ? `ok (${st.sdkTokenSource})` : "UNSET"}, paired=${st.paired ? "yes" : "no"}, notifySession=${st.notifySessionId || "UNSET"}`
   );
 
+  const bleName = process.platform === "darwin" ? "MG-mac" : st.bleName;
   if (skipPair) {
     log("[3/4] Skipped BLE pairing (--skip-pair)");
   } else if (st.paired && !forcePair) {
-    log(`[3/4] Already paired (node=${st.nodeId || "-"}, ble=${st.bleName || "-"}). Persists in ${cfg.resolved.stateDir} (use --force-pair to re-pair).`);
+    log(`[3/4] Already paired (node=${st.nodeId || "-"}, ble=${bleName || "-"}). Persists in ${cfg.resolved.stateDir} (use --force-pair to re-pair).`);
   } else {
     log("\n[3/4] Opening CoreBluetooth pairing window (BLE is needed ONLY once for initial registration)...");
     log("      • If macOS prompts for Bluetooth access for MuseBLEPair, click Allow.");
     log("      • On your iPhone/iPad Muse app: Settings > Devices > Developer mode > Allow community devices -> Add Device");
-    if (st.bleName) {
-      log(`      • Select device: ${st.bleName}`);
+    if (bleName) {
+      log(`      • Select device: ${bleName}`);
     }
     log("      • If prompted for Wi-Fi during pairing, select: macOS-Network");
     log("      • After pairing completes, BLE stops and this Mac connects directly to the Muse VM over outbound WSS.");

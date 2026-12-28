@@ -26,6 +26,7 @@ import os
 import re
 import signal
 import stat
+import sys
 from pathlib import Path
 
 from musegadget import __version__, config, error_report, identity, reaper
@@ -247,7 +248,7 @@ class MuseRelayService(Service):
             "plaintextSdkTokenPresent": plaintext_present,
             "museName": session.muse_name if session else None,
             "nodeId": self.identity.node_id if has_pairing else self.identity.setup_node_id,
-            "bleName": self.identity.ble_name,
+            "bleName": "MG-mac" if sys.platform == "darwin" else self.identity.ble_name,
             "displayName": self.display_name,
             "stateDir": str(config.state_dir()),
             "notifySocketPath": str(self.notify_socket_path) if self.notify_socket_path else None,
@@ -489,7 +490,7 @@ def main() -> int:
     log.info(
         "starting muse-notify-relay service node=%s ble=%s sock=%s notify_session=%s token_src=%s",
         ident.setup_node_id,
-        ident.ble_name,
+        "MG-mac" if sys.platform == "darwin" else ident.ble_name,
         notify_sock,
         service.notify_session_id or "UNSET",
         sdk_token_source,

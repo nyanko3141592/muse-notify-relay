@@ -121,7 +121,8 @@ muse-relay setup
    - 既定で macOS Keychain（`local.muse-notify-relay.sdk-token`、自己専用 ACL）へ永続保存されます。既に登録済みなら自動スキップされます。
 2. **初回 BLE ペアリング（1 回のみ）**
    - macOS の Bluetooth 許可ダイアログ（`MuseBLEPair`）が出たら **許可** をクリックします（出ない場合は *システム設定 > プライバシーとセキュリティ > Bluetooth* で `MuseBLEPair` を有効化）。
-   - Muse アプリで **設定 (Settings) > デバイス (Devices) > デベロッパーモード (Developer mode) > コミュニティデバイスを許可 (Allow community devices) → デバイスを追加 (Add Device)** を開き、Mac 側に表示された `MuseGadgetXXXXXX` を選択します。
+   - Muse アプリで **設定 (Settings) > デバイス (Devices) > デベロッパーモード (Developer mode) > コミュニティデバイスを許可 (Allow community devices) → デバイスを追加 (Add Device)** を開き、`MG-mac` を選択します。
+   - [Meta 公式 SDK の macOS 向け実装](https://github.com/meta/muse-gadget-sdk/pull/702)では、サービス UUID と名前を BLE 広告の上限 31 バイトに収めるため、この短い名前を使います。
    - Wi-Fi 選択画面が出た場合は **`macOS-Network`** を選択します。
    - ペアリング完了と同時に BLE 待受が終了し、LaunchAgent が再読込されて Muse VM へ WSS 接続します。
 
