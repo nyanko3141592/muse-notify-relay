@@ -449,7 +449,8 @@ def run_pair(
             observed["subscribed_count"] += 1
         elif t == "write":
             observed["write_count"] += 1
-        if t in ("init", "advertising", "subscribed", "disconnected", "unavailable", "error"):
+            log.info("BLE write (bytes=%s, mtu=%d)", ev.get("bytes", "?"), ev.get("mtu", ASSUMED_MTU))
+        if t in ("init", "advertising", "connected", "subscribed", "disconnected", "unavailable", "error"):
             observed["events"].append({
                 "ts": round(time.time(), 2),
                 "type": t,

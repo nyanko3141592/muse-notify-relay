@@ -80,8 +80,8 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     private var manager: CBPeripheralManager?
     private var txChar: CBMutableCharacteristic!
     private var rxChar: CBMutableCharacteristic!
-    private var serviceAdded = false
-    private var advertising = false
+    private var pairingActivity: NSObjectProtocol?
+    private var observedCentral: UUID?
     private var subscribedCentral: CBCentral?
     private var pendingNotifications: [PendingNotification] = []
     private var stopping = false
@@ -99,6 +99,9 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        pairingActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated, reason: "Waiting for Muse BLE pairing"
+        )
         let authStr: String
         switch CBManager.authorization {
         case .allowedAlways: authStr = "allowed_always"
@@ -160,18 +163,10 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
         case "disconnect":
             let delay = (obj["delay"] as? Double) ?? 0.3
             bleQueue.asyncAfter(deadline: .now() + max(0.0, delay)) { [weak self] in
-                guard let self = self, let manager = self.manager else { return }
+                guard let self = self, !self.stopping else { return }
+                // Reset the SDK session only. The link and TX subscription can persist.
                 self.pendingNotifications.removeAll()
-                // CoreBluetooth peripheral cannot force-drop a central directly,
-                // so cycling the GATT service resets the active pairing state cleanly.
-                if self.advertising {
-                    manager.stopAdvertising()
-                    self.advertising = false
-                }
                 self.emitter.emit(["type": "disconnected", "reason": "requested"])
-                if !self.stopping && manager.state == .poweredOn {
-                    self.startAdvertising()
-                }
             }
 
         case "stop":
@@ -207,27 +202,23 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
         }
     }
 
-    private func setupServiceAndAdvertise() {
-        guard let manager = self.manager else { return }
-        if !serviceAdded {
-            rxChar = CBMutableCharacteristic(
-                type: kRxUUID,
-                properties: [.write, .writeWithoutResponse],
-                value: nil,
-                permissions: [.writeable]
-            )
-            txChar = CBMutableCharacteristic(
-                type: kTxUUID,
-                properties: [.read, .notify],
-                value: nil,
-                permissions: [.readable]
-            )
-            let service = CBMutableService(type: kServiceUUID, primary: true)
-            service.characteristics = [rxChar, txChar]
-            manager.add(service)
-        } else {
-            startAdvertising()
-        }
+    private func setupServiceAndAdvertise(_ manager: CBPeripheralManager) {
+        manager.removeAllServices()
+        rxChar = CBMutableCharacteristic(
+            type: kRxUUID,
+            properties: [.write, .writeWithoutResponse],
+            value: nil,
+            permissions: [.writeable]
+        )
+        txChar = CBMutableCharacteristic(
+            type: kTxUUID,
+            properties: [.read, .notify],
+            value: nil,
+            permissions: [.readable]
+        )
+        let service = CBMutableService(type: kServiceUUID, primary: true)
+        service.characteristics = [rxChar, txChar]
+        manager.add(service)
     }
 
     private func startAdvertising() {
@@ -243,6 +234,10 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     func shutdown(code: Int32) {
         if stopping { return }
         stopping = true
+        if let activity = pairingActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            pairingActivity = nil
+        }
         if let manager = self.manager, manager.state == .poweredOn {
             manager.stopAdvertising()
             manager.removeAllServices()
@@ -257,12 +252,15 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     // MARK: - CBPeripheralManagerDelegate
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        observedCentral = nil
+        subscribedCentral = nil
+        pendingNotifications.removeAll()
         let stateName: String
         switch peripheral.state {
         case .poweredOn:
             stateName = "powered_on"
             emitter.emit(["type": "state", "state": stateName])
-            setupServiceAndAdvertise()
+            setupServiceAndAdvertise(peripheral)
             return
         case .poweredOff:
             stateName = "powered_off"
@@ -292,7 +290,6 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
             emitter.emit(["type": "error", "message": "didAddService failed: \(err.localizedDescription)"])
             return
         }
-        serviceAdded = true
         emitter.emit(["type": "service_ready", "service_uuid": service.uuid.uuidString.lowercased()])
         startAdvertising()
     }
@@ -302,7 +299,6 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
             emitter.emit(["type": "error", "message": "startAdvertising failed: \(err.localizedDescription)"])
             return
         }
-        advertising = true
         emitter.emit([
             "type": "advertising",
             "local_name": localName,
@@ -313,7 +309,15 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
         ])
     }
 
+    // Peripheral mode exposes first GATT activity, not a link-up callback.
+    private func observeCentral(_ central: CBCentral, via event: String) {
+        guard observedCentral != central.identifier else { return }
+        observedCentral = central.identifier
+        emitter.emit(["type": "connected", "central_id": central.identifier.uuidString, "via": event])
+    }
+
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        observeCentral(central, via: "subscribe")
         subscribedCentral = central
         let mtu = max(23, central.maximumUpdateValueLength + 3)
         emitter.emit([
@@ -326,6 +330,7 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        if observedCentral == central.identifier { observedCentral = nil }
         if subscribedCentral?.identifier == central.identifier {
             subscribedCentral = nil
         }
@@ -338,6 +343,7 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        observeCentral(request.central, via: "read")
         if request.characteristic.uuid == kTxUUID {
             request.value = Data()
             peripheral.respond(to: request, withResult: .success)
@@ -347,22 +353,45 @@ final class MuseBLEPeripheral: NSObject, CBPeripheralManagerDelegate, NSApplicat
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
-        for req in requests {
-            if req.characteristic.uuid == kRxUUID {
-                let central = req.central
-                let mtu = max(23, central.maximumUpdateValueLength + 3)
-                if let val = req.value {
-                    emitter.emit([
-                        "type": "write",
-                        "central_id": central.identifier.uuidString,
-                        "mtu": mtu,
-                        "data_b64": val.base64EncodedString()
-                    ])
-                }
-                peripheral.respond(to: req, withResult: .success)
-            } else {
-                peripheral.respond(to: req, withResult: .attributeNotFound)
+        guard let first = requests.first else { return }
+        let central = first.central
+        observeCentral(central, via: "write")
+        // Validate the entire ATT batch before delivering any packets to the SDK.
+        var writes: [Data] = []
+        var result: CBATTError.Code = .success
+        for request in requests {
+            guard request.characteristic.uuid == kRxUUID else {
+                result = .attributeNotFound
+                break
             }
+            guard request.central.identifier == central.identifier,
+                  subscribedCentral == nil || subscribedCentral?.identifier == central.identifier else {
+                result = .writeNotPermitted
+                break
+            }
+            let value = request.value ?? Data()
+            if request.offset == 0 {
+                writes.append(value)
+            } else if request.offset == writes.last?.count {
+                writes[writes.count - 1].append(value)
+            } else {
+                result = .invalidOffset
+                break
+            }
+        }
+        peripheral.respond(to: first, withResult: result)
+        guard result == .success else {
+            emitter.emit(["type": "error", "message": "GATT write rejected (ATT \(result.rawValue))"])
+            return
+        }
+        for value in writes {
+            emitter.emit([
+                "type": "write",
+                "central_id": central.identifier.uuidString,
+                "mtu": max(23, central.maximumUpdateValueLength + 3),
+                "bytes": value.count,
+                "data_b64": value.base64EncodedString()
+            ])
         }
     }
 
