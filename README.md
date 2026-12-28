@@ -122,10 +122,11 @@ muse-relay setup
    - Stored persistently in macOS Keychain (`local.muse-notify-relay.sdk-token`, self-only ACL). Automatically skipped if already configured.
 2. **Pair over BLE (once)**
    - Click **Allow** if macOS prompts for Bluetooth access for `MuseBLEPair` (or enable it under *System Settings > Privacy & Security > Bluetooth*).
-   - In the Muse app, open **Settings > Devices > Developer mode > Allow community devices → Add Device** and select `MG-mac`.
+   - In the Muse app, open **Settings > Devices > Developer mode > Allow community devices → Add Device** and select **`MG-mac`**.
    - [Meta’s macOS pairing implementation](https://github.com/meta/muse-gadget-sdk/pull/702) uses this short name to fit the service UUID and name within the 31-byte BLE advertising limit.
-   - If prompted for Wi-Fi during pairing, select **`macOS-Network`**.
-   - Once pairing completes, BLE stops and the LaunchAgent reloads to connect directly to the Muse VM over WSS.
+   - If the app stalls on "Connecting", force-quitting other BLE scanner apps (such as nRF Connect) and toggling iPhone Bluetooth **OFF → ON** before selecting `MG-mac` again was observed to clear the stall *(observed sequence during live pairing on 2026-12-29; root causality is not definitively established)*.
+   - On the Wi-Fi screen during pairing, select **`macOS-Network`**. Any dummy password passes (no Wi-Fi credential validation is performed; the Mac uses its own network connection).
+   - Once pairing completes, BLE stops and the LaunchAgent reloads to connect directly to the Muse VM over outbound WSS.
 
 ### 4. Verify operation
 
@@ -246,7 +247,11 @@ Store persistent user settings outside the repository in `~/.muse-relay/config.j
 
 ## Verification Status
 
-To avoid overstating readiness, automated coverage and live hardware gaps are listed separately.
+To avoid overstating readiness, live hardware results, automated coverage, and remaining gaps are listed separately.
+
+### Verified on live hardware (2026-12-29)
+- End-to-end initial BLE pairing on macOS (`ble=MG-mac`) with the iPhone Muse app, passing the Wi-Fi step via `macOS-Network` (dummy password accepted without validation)
+- Post-pairing LaunchAgent connection to the live Muse VM over outbound WSS/Noise (`muse-relay status`: `Paired: yes`, `State: connected`, SDK token loaded via `keychain_fd`) and `muse-relay verify --live` passing `live_connection`
 
 ### Verified via automated tests & preflight checks
 - Signed `MuseRelayKeychainHelper.app` Keychain self-only ACL, read-back verification, safe legacy plaintext migration, ACL preservation across rebuild checks, optional env overrides, and `0644` env file rejection
@@ -255,9 +260,8 @@ To avoid overstating readiness, automated coverage and live hardware gaps are li
 - Independent `t3 thread show --json` + local artifact verification, false-completion override, missing-evidence downgrade, deduplication, non-resend on `send_unknown`, bounded retries, and `reconcile --dry-run`
 - Fresh isolated-HOME install & `setup --dry-run`, simulated `--wait-for-pairing` → `--live` auto-verification, and `audit:dist` distribution safety checks
 
-### Not Yet Verified (Step 4 live hardware tests are unexecuted)
-- End-to-end live hardware BLE pairing through WSS `connected: true` against the live Muse VM
-- Live delivery of the fixed-template alert into the dedicated side chat, automatic wake-up of the Muse assistant, and reporting back to the original requester chat
+### Not Yet Verified (remaining Step 4 live checks)
+- Live delivery of the fixed-template alert into the dedicated side chat (`live_relay_delivery` returned `retry_waiting` / `rejected_by_muse` during 2026-12-29 checks because the Muse VM requires a UUID-formatted `session_id` rather than a non-UUID slug such as the current default `t3-lane-notify`; delivery completion, automatic wake-up of the Muse assistant, and reporting back to the original requester chat are not yet confirmed)
 - Away-from-home delivery (cellular network, Bluetooth off, locked phone) while the pairing device is left at home, sleeping, or powered off, as well as cross-device sync and push notifications
 - Long-idle reconnection and network-drop recovery behavior *(note: the current implementation does not auto-flush all pending events immediately upon reconnect; pending events are recovered on the next watcher retry or periodic `reconcile`)*
 - iPad Muse app pairing UI, Developer mode availability, and permission persistence across restarts

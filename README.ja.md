@@ -121,10 +121,11 @@ muse-relay setup
    - 既定で macOS Keychain（`local.muse-notify-relay.sdk-token`、自己専用 ACL）へ永続保存されます。既に登録済みなら自動スキップされます。
 2. **初回 BLE ペアリング（1 回のみ）**
    - macOS の Bluetooth 許可ダイアログ（`MuseBLEPair`）が出たら **許可** をクリックします（出ない場合は *システム設定 > プライバシーとセキュリティ > Bluetooth* で `MuseBLEPair` を有効化）。
-   - Muse アプリで **設定 (Settings) > デバイス (Devices) > デベロッパーモード (Developer mode) > コミュニティデバイスを許可 (Allow community devices) → デバイスを追加 (Add Device)** を開き、`MG-mac` を選択します。
+   - Muse アプリで **設定 (Settings) > デバイス (Devices) > デベロッパーモード (Developer mode) > コミュニティデバイスを許可 (Allow community devices) → デバイスを追加 (Add Device)** を開き、**`MG-mac`** を選択します。
    - [Meta 公式 SDK の macOS 向け実装](https://github.com/meta/muse-gadget-sdk/pull/702)では、サービス UUID と名前を BLE 広告の上限 31 バイトに収めるため、この短い名前を使います。
-   - Wi-Fi 選択画面が出た場合は **`macOS-Network`** を選択します。
-   - ペアリング完了と同時に BLE 待受が終了し、LaunchAgent が再読込されて Muse VM へ WSS 接続します。
+   - 接続中のまま進まない場合は、競合する BLE スキャナアプリ（nRF Connect 等）を完全終了し、iPhone の Bluetooth を **OFF → ON** にしてから再度 `MG-mac` を選択する手順で停滞が解消した観測例があります（※2026-12-29 の実機ペアリング時に観測された順序であり、因果関係は未断定です）。
+   - Wi-Fi 選択画面では **`macOS-Network`** を選択します。パスワード欄はダミー入力で通過できます（パスワード検証は行われず、Mac 本体のネットワーク接続を使用します）。
+   - ペアリング完了と同時に BLE 待受が終了し、LaunchAgent が再読込されて Muse VM へ外向き WSS 接続します。
 
 ### 4. 動作確認
 
@@ -245,7 +246,11 @@ t3-lane-relay reconcile --dry-run
 
 ## 検証状況・未検証事項
 
-誇張を避けるため、自動テスト済みの範囲と実機未検証の範囲を明記します。
+誇張を避けるため、実機で確認済みの範囲、自動テスト済みの範囲、および残る未検証範囲を明記します。
+
+### 実機で検証済み（2026-12-29）
+- macOS（`ble=MG-mac`）と iPhone 版 Muse アプリ間の初回 BLE ペアリング完了（Wi-Fi 画面は `macOS-Network` を選択し、ダミーパスワードで通過）
+- ペアリング完了後の常駐 LaunchAgent による Muse VM への外向き WSS/Noise 接続確認（`muse-relay status` で `Paired: yes` / `State: connected` / SDK トークン `keychain_fd` 読込を確認、`muse-relay verify --live` の `live_connection` は OK）
 
 ### 自動テスト・前段チェックで検証済み
 - 署名済み `MuseRelayKeychainHelper.app` の Keychain 自己専用 ACL、読戻し検証、旧平文の安全移行、再ビルド時の ACL 維持、任意 env 上書き、`0644` env ファイル拒否
@@ -254,9 +259,8 @@ t3-lane-relay reconcile --dry-run
 - `t3 thread show --json` とローカル成果物の独立照合、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、回数上限付き再送、`reconcile --dry-run`
 - 隔離新規ホーム環境での `install.sh` / `setup --dry-run`、模擬ペアリング完了からの `--wait-for-pairing` → `--live` 自動検証、および `audit:dist` 配布監査
 
-### 未検証（手順 4 の実機検証は未実施）
-- 実機での初回 BLE ペアリング完了から Muse VM 接続（`connected: true`）までの通し確認
-- 実機接続後の専用サイドチャットへの定型通知到達、Muse アシスタントの自動起動、および元の依頼先チャットへの報告到達
+### 未検証（残る手順 4 の実機検証項目）
+- 専用サイドチャットへの定型通知の配達完了（2026-12-29 時点の `verify --live` では `live_relay_delivery` が `retry_waiting` / `rejected_by_muse` となり未確認。Muse VM 側が `session_id` に UUID 形式を要求し、既定値 `t3-lane-notify` のような非 UUID スラッグを拒否するため）、Muse アシスタントの自動起動、および元の依頼先チャットへの報告到達
 - ペアリング端末を自宅に置いたまま／スリープ・電源オフにした状態での外出先（携帯回線・Bluetooth オフ・画面ロック中）の受信・プッシュ通知到達・端末間同期
 - 長時間放置後やネットワーク断復帰後の自動再接続挙動（なお現行仕様では、接続復帰を契機に未送信分を一括即時再送する処理はなく、単発ウォッチャーの再試行または定期 `reconcile` による回収となります）
 - iPad 版 Muse アプリでの初回登録 UI・Developer mode 対応・再起動後の許可保持
