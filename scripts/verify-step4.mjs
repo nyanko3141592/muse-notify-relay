@@ -139,17 +139,30 @@ async function runPreflightChecks() {
         },
         2000
       );
+      const rExtraOrigin = await relaySocketRpc(
+        notifySock,
+        {
+          op: "send_verified_event",
+          eventRefId: "evt-20261225-preflight002",
+          category: "完了",
+          dedupKey: "dk-preflight0002",
+          originSessionId: "00000000-0000-4000-8000-000000000000",
+        },
+        2000
+      );
       const rStatus = await relaySocketRpc(notifySock, { op: "relay_status" }, 2000);
       const ok =
         rArb?.ok === false &&
         rSub?.ok === false &&
         rExtra?.ok === false &&
         String(rExtra?.error || "").includes("forbidden_fields") &&
+        rExtraOrigin?.ok === false &&
+        String(rExtraOrigin?.error || "").includes("forbidden_fields") &&
         rStatus?.ok === true;
       add(
         "notify_relay_security",
         ok,
-        `arbitraryRejected=${rArb?.ok === false}, subscribeRejected=${rSub?.ok === false}, sessionOverrideRejected=${rExtra?.ok === false}, relayStatusOk=${rStatus?.ok === true}`
+        `arbitraryRejected=${rArb?.ok === false}, subscribeRejected=${rSub?.ok === false}, sessionOverrideRejected=${rExtra?.ok === false}, originSessionOverrideRejected=${rExtraOrigin?.ok === false}, relayStatusOk=${rStatus?.ok === true}`
       );
     } catch (err) {
       add("notify_relay_security", false, `probe error: ${err.message}`);

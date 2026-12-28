@@ -50,6 +50,13 @@ TERMINAL_STATUS_TO_CATEGORY: dict[str, str] = {
 NON_TERMINAL_STATUSES = frozenset({"running", "queued", "pending", "starting", "in_progress"})
 VALID_CANDIDATE_STATUSES = frozenset({"completed", "stopped", "failed"})
 _ID_RE = re.compile(r"^[A-Za-z0-9:._/@%-]{1,160}$")
+_SESSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def is_valid_session_id(val: str | None) -> bool:
+    return bool(val and isinstance(val, str) and _SESSION_ID_RE.fullmatch(val.strip()))
 
 
 def utc_now_iso() -> str:
@@ -459,6 +466,7 @@ class NotifyRelayController:
         assigned_provider: str = "",
         assigned_model: str = "",
         origin_channel: str = "main",
+        origin_session_id: str = "",
         work_dir: str = "",
         progress_path: str = "",
         expected_artifacts: list[str] | None = None,
@@ -468,6 +476,10 @@ class NotifyRelayController:
         for label, val in (("taskId", task_id), ("threadId", thread_id), ("runId", run_id), ("revision", revision)):
             if not val or not _ID_RE.fullmatch(val):
                 return {"ok": False, "error": f"invalid_{label}"}
+
+        raw_origin_sid = (origin_session_id or "").strip()
+        if raw_origin_sid and not is_valid_session_id(raw_origin_sid):
+            return {"ok": False, "error": "invalid_originSessionId"}
 
         now_iso = utc_now_iso()
         resolved_work_dir = str(Path(work_dir).expanduser().resolve()) if work_dir else ""
@@ -507,6 +519,7 @@ class NotifyRelayController:
                 "assignedProvider": assigned_provider.strip(),
                 "assignedModel": assigned_model.strip(),
                 "originChannel": origin_channel.strip() or "main",
+                "originSessionId": raw_origin_sid or None,
                 "workDir": resolved_work_dir,
                 "progressPath": resolved_progress,
                 "expectedArtifacts": normalized_artifacts,
@@ -716,7 +729,7 @@ class NotifyRelayController:
                         "category": existing["category"],
                         "deliveryState": dstate,
                     }
-                if dstate in ("rejected_permanent", "blocked_no_session_id"):
+                if dstate in ("rejected_permanent", "blocked_no_session_id", "invalid_origin_session_id"):
                     out = {
                         "ok": False,
                         "outcome": dstate,
@@ -725,6 +738,7 @@ class NotifyRelayController:
                         "category": existing["category"],
                         "deliveryState": dstate,
                         "sessionId": existing["delivery"].get("sessionId"),
+                        "routing": existing["delivery"].get("routing"),
                         "error": existing["delivery"].get("lastError"),
                     }
                     if existing["delivery"].get("lastHttpStatus") is not None:
@@ -776,6 +790,7 @@ class NotifyRelayController:
                         "assignedProvider": dispatch["assignedProvider"],
                         "assignedModel": dispatch["assignedModel"],
                         "originChannel": dispatch["originChannel"],
+                        "originSessionId": dispatch.get("originSessionId") or None,
                         "workDir": dispatch["workDir"],
                         "progressPath": dispatch["progressPath"],
                         "expectedArtifacts": list(dispatch.get("expectedArtifacts") or []),
@@ -791,6 +806,7 @@ class NotifyRelayController:
                         "lastHttpStatus": None,
                         "sentAt": None,
                         "sessionId": None,
+                        "routing": None,
                         "museMessageId": None,
                     },
                     "inspection": {
@@ -837,6 +853,7 @@ class NotifyRelayController:
                 delivery["state"] = "sent_acked"
                 delivery["sentAt"] = now_iso
                 delivery["sessionId"] = rpc_res.get("sessionId")
+                delivery["routing"] = rpc_res.get("routing")
                 delivery["museMessageId"] = rpc_res.get("messageId")
                 delivery["lastError"] = None
                 delivery["lastHttpStatus"] = (
@@ -851,6 +868,7 @@ class NotifyRelayController:
                     "dedupKey": dedup_key,
                     "category": category,
                     "sessionId": delivery["sessionId"],
+                    "routing": delivery.get("routing"),
                     "messageId": delivery["museMessageId"],
                     "attempts": delivery["attempts"],
                 }
@@ -864,6 +882,8 @@ class NotifyRelayController:
             delivery["lastHttpStatus"] = http_status
             if rpc_res.get("sessionId"):
                 delivery["sessionId"] = rpc_res.get("sessionId")
+            if rpc_res.get("routing"):
+                delivery["routing"] = rpc_res.get("routing")
 
             is_permanent_4xx = (
                 dstate == "rejected_by_muse"
@@ -877,6 +897,9 @@ class NotifyRelayController:
                 delivery["nextRetryAt"] = None
             elif dstate == "blocked_no_session_id":
                 delivery["state"] = "blocked_no_session_id"
+                delivery["nextRetryAt"] = None
+            elif dstate == "invalid_origin_session_id":
+                delivery["state"] = "invalid_origin_session_id"
                 delivery["nextRetryAt"] = None
             elif is_permanent_4xx:
                 delivery["state"] = "rejected_permanent"
@@ -897,6 +920,7 @@ class NotifyRelayController:
                 "dedupKey": dedup_key,
                 "category": category,
                 "sessionId": delivery.get("sessionId"),
+                "routing": delivery.get("routing"),
                 "attempts": delivery["attempts"],
                 "maxAttempts": delivery["maxAttempts"],
                 "nextRetryAt": delivery["nextRetryAt"],
@@ -1054,6 +1078,11 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--provider", default="")
     p_reg.add_argument("--model", default="")
     p_reg.add_argument("--origin", default="main")
+    p_reg.add_argument(
+        "--origin-session-id",
+        default="",
+        help="Optional origin side-chat session UUID for direct delivery (falls back to fixed session if unset)",
+    )
     p_reg.add_argument("--work-dir", default="")
     p_reg.add_argument("--progress", default="")
     p_reg.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
@@ -1100,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
             assigned_provider=args.provider,
             assigned_model=args.model,
             origin_channel=args.origin,
+            origin_session_id=args.origin_session_id,
             work_dir=args.work_dir,
             progress_path=args.progress,
             expected_artifacts=args.artifact,

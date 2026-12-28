@@ -146,14 +146,15 @@ muse-relay verify --live
 
 ### 1. オーケストレーター側：標準発注ラッパー＋単発ウォッチャー起動
 
-発注時は生の `t3 thread start` を使わず、[`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
+発注時は生の `t3 thread start` を使わず、[`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・任意の `--origin-session-id`（発注元サイドチャットへの直接配達先 UUID）・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
 
 ```bash
 t3-dispatch start \
   --project "/path/to/workspace" \
   --prompt "実装内容..." \
   --provider "claudeAgent" \
-  --origin "main" \
+  --origin "side-chat:<元の依頼先チャット名>" \
+  --origin-session-id "<発注元サイドチャットのUUID>" \
   --progress "/path/to/workspace/PROGRESS.md" \
   --artifact "/path/to/workspace/REPORT.md" \
   --revision "r1"
@@ -219,7 +220,7 @@ t3-lane-relay reconcile --dry-run
 | `logsDir` | `MUSE_RELAY_LOGS_DIR` | `~/.muse-relay/logs` | LaunchAgent・ウォッチャーログ出力先（`0700`） |
 | `keychainService` | `MUSE_RELAY_KEYCHAIN_SERVICE` | `local.muse-notify-relay.sdk-token` | macOS Keychain サービス名（既定のトークン保管先） |
 | `sdkTokenEnvFile` | `MUSE_RELAY_ENV_FILE` | `""`（無効） | 任意オプトイン `0600` env ファイルのパス |
-| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""`（初回 install/setup 時に UUIDv4 を自動生成） | 通知専用の固定サイドチャット UUID（Muse VM は UUID 形式を要求。未設定・不正形式は fail-closed で拒否） |
+| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""`（初回 install/setup 時に UUIDv4 を自動生成） | `originSessionId` 未登録時に使う固定フォールバック兼監査サイドチャット UUID（Muse VM は UUID 形式を要求。未設定・不正形式は fail-closed で拒否） |
 | `notifyRelay.t3Bin` | `T3_BIN` | `t3` | 公開 `t3` CLI のパス |
 | `notifyRelay.maxRetryAttempts` | — | `3` | 初回を含む送信試行の上限回数 |
 | `notifyRelay.retryBaseSec` | — | `5` | 指数バックオフの基準秒数（5s → 10s） |
@@ -241,7 +242,7 @@ t3-lane-relay reconcile --dry-run
 
 - **キーの Keychain 集中管理・レーン非配布**：SDK トークンは署名済み `MuseRelayKeychainHelper.app` が自己専用 `SecAccess` ACL 付きで macOS Keychain に保管し、サービス起動時のみ匿名パイプ FD（`--sdk-token-fd`）で渡して環境変数を消去します。値を取り出すコマンド（`get` / `dump` / `export`）は実装しておらず、実行レーン（`lane-notify` やスキル）には一切の認証情報を渡しません。
 - **旧平文トークンの安全移行**：万一 `stateDir/sdk_token` が残っている場合は、Keychain への書き込みと `SecItemCopyMatching` による読戻し一致を確認した後にのみ旧ファイルを削除します。
-- **任意本文・任意宛先の遮断**：`notify-relay.sock`（`0600`）は `send_verified_event`（`eventRefId`・`category`・`dedupKey` の厳格バリデーション）と状態照会のみを受け付けます。任意メッセージ本文、`session_id` 上書き、`subscribe_chat` などは拒否し、宛先未設定時は fail-closed で送信を遮断します。
+- **任意本文・任意宛先の遮断**：`notify-relay.sock`（`0600`）は `send_verified_event`（`eventRefId`・`category`・`dedupKey` の厳格バリデーション）と状態照会のみを受け付けます。任意メッセージ本文、ペイロードでの `session_id`／`originSessionId` 上書き、`subscribe_chat` などは拒否し、配達先はローカル `0600` 台帳の発注側登録値（または設定の固定フォールバック）のみを使用します。宛先未設定時は fail-closed で遮断します。
 - **リモート実行コマンドの全遮断**：`HealthOnlyExecutor` により、Muse Gadget SDK 側の `system.run` / `file.read` / `file.write` をすべて無効化し、読み取り専用の `device.health` のみを公開します。
 - **同一 OS ユーザー実行時の制約**：通常運用（`LaunchAgent`）はログインユーザー権限で動作するため、同一 UID 上で自由なシェルを持つ他プロセスから POSIX 権限（`0600`/`0700`）だけで `~/.muse-relay/state/pairing.json` 等への直接アクセスを完全に遮断することは OS 仕様上できません。厳格なプロセス隔離が必要な場合は、専用サービスアカウントと `/Library/LaunchDaemons/` へ分離し、`notify-relay.sock` のみ限定グループ権限（`0660`）で公開してください。
 

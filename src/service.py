@@ -13,7 +13,9 @@ official `musegadget` SDK:
   accepting ONLY `status`, `relay_status`, and `send_verified_event` (verified eventRefId +
   category 完了/停止/失敗). Arbitrary message bodies, arbitrary `session_id` overrides,
   `subscribe_chat`, `wait`, and `device` hints are strictly rejected.
-- Always delivers strictly to the configured fixed side-chat `session_id` (fail-closed if unset).
+- Delivers verified events to the dispatch's trusted `originSessionId` (registered in the local
+  0600 relay ledger solely by the orchestrator's `register-dispatch`), falling back to the
+  configured fixed side-chat `session_id` when unset (fail-closed if neither is configured).
 """
 
 from __future__ import annotations
@@ -226,6 +228,7 @@ class MuseRelayService(Service):
         sdk_token_problem: str | None = None,
         notify_session_id: str | None = None,
         notify_socket_path: Path | None = None,
+        ledger_path: Path | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -243,6 +246,7 @@ class MuseRelayService(Service):
             self.notify_session_problem = "notify_session_id_not_configured"
 
         self.notify_socket_path = notify_socket_path
+        self.ledger_path = ledger_path
         self._notify_lock = asyncio.Lock()
         self._notify_inflight = 0
         self._notify_sent_count = 0
@@ -303,6 +307,7 @@ class MuseRelayService(Service):
             "displayName": self.display_name,
             "stateDir": str(config.state_dir()),
             "notifySocketPath": str(self.notify_socket_path) if self.notify_socket_path else None,
+            "ledgerPath": str(self.ledger_path) if self.ledger_path else None,
             "notifySessionConfigured": bool(self.notify_session_id),
             "notifySessionId": self.notify_session_id,
             "notifySessionProblem": self.notify_session_problem,
@@ -332,6 +337,77 @@ class MuseRelayService(Service):
             pass
         finally:
             writer.close()
+
+    def _resolve_target_session(
+        self, event_ref_id: str, dedup_key: str, category: str
+    ) -> tuple[str | None, str, str | None]:
+        """Resolve destination session strictly from the trusted ledger dispatch record, or fall back to fixed session.
+
+        Security invariant:
+        - Never trusts any session field in socket requests (`forbidden_fields` rejects extra keys).
+        - Reads `originSessionId` exclusively from `dispatches[runId]` (written only by orchestrator
+          `register-dispatch`) after verifying the `(eventRefId, dedupKey, category, runId)` linkage
+          and ensuring the dispatch is not superseded.
+        - Falls back to `self.notify_session_id` (fixed audit/fallback side chat) when unset or when
+          the event is not in the configured ledger (e.g., isolated `verify --live`).
+        """
+        if self.ledger_path:
+            try:
+                st = os.lstat(self.ledger_path)
+            except OSError:
+                st = None
+
+            if st is not None:
+                if not stat.S_ISREG(st.st_mode):
+                    log.warning("ignoring non-regular ledger path %s for originSessionId lookup", self.ledger_path)
+                elif (st.st_mode & 0o022) != 0:
+                    log.warning(
+                        "ignoring group/world-writable ledger path %s for originSessionId lookup",
+                        self.ledger_path,
+                    )
+                else:
+                    try:
+                        data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as exc:
+                        log.warning("failed reading ledger %s for originSessionId lookup: %s", self.ledger_path, exc)
+                        data = None
+
+                    if isinstance(data, dict):
+                        event_by_ref = data.get("eventByRef")
+                        events = data.get("events")
+                        dispatches = data.get("dispatches")
+                        if (
+                            isinstance(event_by_ref, dict)
+                            and isinstance(events, dict)
+                            and isinstance(dispatches, dict)
+                            and event_by_ref.get(event_ref_id) == dedup_key
+                        ):
+                            ev = events.get(dedup_key)
+                            snap = ev.get("dispatchSnapshot") if isinstance(ev, dict) else None
+                            if (
+                                isinstance(ev, dict)
+                                and isinstance(snap, dict)
+                                and ev.get("eventRefId") == event_ref_id
+                                and ev.get("category") == category
+                            ):
+                                run_id = snap.get("runId")
+                                dispatch = dispatches.get(run_id) if isinstance(run_id, str) else None
+                                if (
+                                    isinstance(dispatch, dict)
+                                    and not dispatch.get("superseded")
+                                    and dispatch.get("taskId") == snap.get("taskId")
+                                    and dispatch.get("threadId") == snap.get("threadId")
+                                ):
+                                    raw_origin_sid = dispatch.get("originSessionId")
+                                    if raw_origin_sid is not None and str(raw_origin_sid).strip():
+                                        origin_sid = str(raw_origin_sid).strip()
+                                        if _SESSION_ID_RE.fullmatch(origin_sid):
+                                            return origin_sid, "origin_session", None
+                                        return None, "origin_session", "invalid_origin_session_id"
+
+        if self.notify_session_id:
+            return self.notify_session_id, "fallback_session", None
+        return None, "fallback_session", self.notify_session_problem or "notify_session_id_not_configured"
 
     async def _dispatch_notify_request(self, request: object) -> dict:
         if not isinstance(request, dict):
@@ -374,12 +450,21 @@ class MuseRelayService(Service):
             self._notify_rejected_count += 1
             return {"ok": False, "error": "invalid_dedup_key"}
 
-        if not self.notify_session_id:
+        target_session_id, routing, resolve_err = self._resolve_target_session(
+            event_ref_id, dedup_key, category
+        )
+        if not target_session_id:
             self._notify_rejected_count += 1
+            dstate = (
+                "invalid_origin_session_id"
+                if resolve_err == "invalid_origin_session_id"
+                else "blocked_no_session_id"
+            )
             return {
                 "ok": False,
-                "deliveryState": "blocked_no_session_id",
-                "error": self.notify_session_problem or "notify_session_id_not_configured",
+                "deliveryState": dstate,
+                "routing": routing,
+                "error": resolve_err or "notify_session_id_not_configured",
             }
 
         if self._notify_inflight >= NOTIFY_MAX_QUEUE_INFLIGHT:
@@ -390,7 +475,6 @@ class MuseRelayService(Service):
             }
 
         fixed_body = format_fixed_notify_template(event_ref_id, category)
-        target_session_id = self.notify_session_id
 
         self._notify_inflight += 1
         try:
@@ -403,13 +487,15 @@ class MuseRelayService(Service):
                         "error": "not connected to the Muse",
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
+                        "routing": routing,
                     }
 
                 log.info(
-                    "relaying verified event ref=%s category=%s to fixed side-chat session=%s",
+                    "relaying verified event ref=%s category=%s to side-chat session=%s routing=%s",
                     event_ref_id,
                     category,
                     target_session_id,
+                    routing,
                 )
                 try:
                     # Dedicated side-chat send: NO device hint, NO reply wait
@@ -424,6 +510,7 @@ class MuseRelayService(Service):
                         "error": "Muse did not acknowledge relay notification before timeout",
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
+                        "routing": routing,
                     }
                 except Exception as exc:
                     return {
@@ -432,6 +519,7 @@ class MuseRelayService(Service):
                         "error": f"{type(exc).__name__}: {exc}",
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
+                        "routing": routing,
                     }
 
                 resp_body = ack.get("response") if isinstance(ack, dict) else None
@@ -444,9 +532,10 @@ class MuseRelayService(Service):
                 if ack_rejected:
                     err_detail = _extract_muse_error(ack)
                     log.warning(
-                        "Muse rejected relay event ref=%s session=%s status=%s error=%s",
+                        "Muse rejected relay event ref=%s session=%s routing=%s status=%s error=%s",
                         event_ref_id,
                         target_session_id,
+                        routing,
                         http_status,
                         err_detail,
                     )
@@ -456,6 +545,7 @@ class MuseRelayService(Service):
                         "error": err_detail,
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
+                        "routing": routing,
                     }
                     if http_status is not None:
                         reply["httpStatus"] = http_status
@@ -464,9 +554,10 @@ class MuseRelayService(Service):
                 self._notify_sent_count += 1
                 msg_id = _extract_muse_message_id(ack)
                 log.info(
-                    "delivered verified event ref=%s session=%s status=%s message_id=%s",
+                    "delivered verified event ref=%s session=%s routing=%s status=%s message_id=%s",
                     event_ref_id,
                     target_session_id,
+                    routing,
                     http_status,
                     msg_id or "-",
                 )
@@ -476,6 +567,7 @@ class MuseRelayService(Service):
                     "eventRefId": event_ref_id,
                     "category": category,
                     "sessionId": target_session_id,
+                    "routing": routing,
                     "messageId": msg_id,
                     "template": fixed_body,
                 }
@@ -543,12 +635,18 @@ def main() -> int:
         if notify_sock_env
         else (Path.home() / ".muse-relay" / "notify-relay.sock")
     )
+    ledger_env = os.environ.get("MUSE_RELAY_LEDGER", "").strip()
+    ledger_path = (
+        Path(ledger_env).expanduser()
+        if ledger_env
+        else (Path.home() / ".muse-relay" / "relay-ledger.json")
+    )
 
     ident = identity.load_or_create()
     exe = HealthOnlyExecutor(Account.current())
     guide_text = (
         f"muse-notify-relay ({display_name}) — verified completion notification bridge "
-        f"delivering fixed-template events to side chat '{notify_session_id or 'unset'}'."
+        f"delivering fixed-template events to origin side chat or fallback '{notify_session_id or 'unset'}'."
     )
     service = MuseRelayService(
         identity=ident,
@@ -560,13 +658,15 @@ def main() -> int:
         guide=guide_text,
         notify_session_id=notify_session_id,
         notify_socket_path=notify_sock,
+        ledger_path=ledger_path,
     )
 
     log.info(
-        "starting muse-notify-relay service node=%s ble=%s sock=%s notify_session=%s token_src=%s",
+        "starting muse-notify-relay service node=%s ble=%s sock=%s ledger=%s notify_session=%s token_src=%s",
         ident.setup_node_id,
         "MG-mac" if sys.platform == "darwin" else ident.ble_name,
         notify_sock,
+        ledger_path,
         service.notify_session_id or "UNSET",
         sdk_token_source,
     )

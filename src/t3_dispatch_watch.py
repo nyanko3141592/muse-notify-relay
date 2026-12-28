@@ -30,6 +30,7 @@ if str(SRC_DIR) not in sys.path:
 from notify_relay import (  # noqa: E402
     NotifyRelayController,
     default_t3_show_runner,
+    is_valid_session_id,
     resolve_relay_config,
     resolve_t3_bin,
 )
@@ -201,6 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--provider", default="", help="Expected providerInstanceId (e.g. claudeAgent, codex, antigravity)")
         p.add_argument("--model", default="", help="Expected model identifier")
         p.add_argument("--origin", default="main", help="Original requester channel/chat reference")
+        p.add_argument(
+            "--origin-session-id",
+            default="",
+            help="Optional origin side-chat session UUID for direct completion delivery (falls back to fixed session if unset)",
+        )
         p.add_argument("--progress", default="", help="Expected PROGRESS.md path (defaults to <work-dir>/PROGRESS.md)")
         p.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
         p.add_argument("--revision", default="r1", help="Dispatch revision identifier")
@@ -242,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         prompt_text = _resolve_prompt(args.prompt, args.prompt_file)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+    origin_session_id = (args.origin_session_id or "").strip()
+    if origin_session_id and not is_valid_session_id(origin_session_id):
+        print(json.dumps({"ok": False, "error": "invalid_originSessionId"}, ensure_ascii=False))
         return 1
 
     task_id = args.task_id.strip() or _auto_task_id()
@@ -302,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         assigned_provider=provider,
         assigned_model=model,
         origin_channel=args.origin,
+        origin_session_id=origin_session_id,
         work_dir=work_dir,
         progress_path=args.progress,
         expected_artifacts=args.artifact,
@@ -332,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
                 "assignedProvider": provider,
                 "assignedModel": model,
                 "originChannel": dispatch_rec.get("originChannel", args.origin),
+                "originSessionId": dispatch_rec.get("originSessionId"),
                 "workDir": dispatch_rec.get("workDir", work_dir),
                 "progressPath": dispatch_rec.get("progressPath", args.progress),
                 "expectedArtifacts": dispatch_rec.get("expectedArtifacts", []),

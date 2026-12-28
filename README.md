@@ -147,14 +147,15 @@ muse-relay verify --live
 
 ### 1. Orchestrator: standard dispatch wrapper + detached per-run watcher
 
-Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--progress`, and `--artifact` are registered immediately before the watcher starts:
+Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, optional `--origin-session-id` (direct delivery to the originating side chat), `--progress`, and `--artifact` are registered immediately before the watcher starts:
 
 ```bash
 t3-dispatch start \
   --project "/path/to/workspace" \
   --prompt "Implement feature..." \
   --provider "claudeAgent" \
-  --origin "main" \
+  --origin "side-chat:<origin-chat-name>" \
+  --origin-session-id "<origin-side-chat-uuid>" \
   --progress "/path/to/workspace/PROGRESS.md" \
   --artifact "/path/to/workspace/REPORT.md" \
   --revision "r1"
@@ -220,7 +221,7 @@ Store persistent user settings outside the repository in `~/.muse-relay/config.j
 | `logsDir` | `MUSE_RELAY_LOGS_DIR` | `~/.muse-relay/logs` | LaunchAgent and watcher log directory (`0700`) |
 | `keychainService` | `MUSE_RELAY_KEYCHAIN_SERVICE` | `local.muse-notify-relay.sdk-token` | macOS Keychain service name (default token store) |
 | `sdkTokenEnvFile` | `MUSE_RELAY_ENV_FILE` | `""` (disabled) | Optional opt-in `0600` env file path |
-| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""` (auto-generated UUIDv4 on first install/setup) | Fixed destination side-chat UUID (Muse VM requires UUID format; fail-closed if unset or invalid) |
+| `notifyRelay.sessionId` | `MUSE_RELAY_SESSION_ID` | `""` (auto-generated UUIDv4 on first install/setup) | Fallback/audit fixed side-chat UUID used when a dispatch has no `originSessionId` (Muse VM requires UUID format; fail-closed if unset or invalid) |
 | `notifyRelay.t3Bin` | `T3_BIN` | `t3` | Path to public `t3` CLI |
 | `notifyRelay.maxRetryAttempts` | — | `3` | Max send attempts including initial try |
 | `notifyRelay.retryBaseSec` | — | `5` | Exponential backoff base in seconds (5s → 10s) |
@@ -242,7 +243,7 @@ Store persistent user settings outside the repository in `~/.muse-relay/config.j
 
 - **Centralized Keychain storage; no keys given to lanes**: The signed `MuseRelayKeychainHelper.app` stores the SDK token in macOS Keychain with a self-only `SecAccess` ACL, injects it at startup only via an anonymous pipe FD (`--sdk-token-fd`), and scrubs env vars immediately. No `get`/`dump`/`export` command exists, and neither `lane-notify` nor the lane skill receives credentials or raw sockets.
 - **Safe migration of legacy plaintext tokens**: If a legacy `stateDir/sdk_token` file exists, it is imported into Keychain and verified via `SecItemCopyMatching` read-back **before** the legacy file is removed.
-- **No arbitrary message bodies or destination overrides**: `notify-relay.sock` (`0600`) accepts only `send_verified_event` (strictly validated `eventRefId`, `category`, `dedupKey`) and status queries. Free-form text, `session_id` overrides, and `subscribe_chat` are rejected; an unset destination fails closed.
+- **No arbitrary message bodies or destination overrides**: `notify-relay.sock` (`0600`) accepts only `send_verified_event` (strictly validated `eventRefId`, `category`, `dedupKey`) and status queries. Free-form text, `session_id` / `originSessionId` overrides in payloads, and `subscribe_chat` are rejected; destinations are resolved strictly from orchestrator-trusted `register-dispatch` records in the local `0600` ledger (or fallback `notifyRelay.sessionId`), failing closed when unset.
 - **Remote execution commands disabled**: `HealthOnlyExecutor` blocks `system.run`, `file.read`, and `file.write`, exposing only read-only `device.health`.
 - **Same-UID limitation**: Under a normal user `LaunchAgent`, POSIX `0600`/`0700` permissions cannot completely isolate `~/.muse-relay/state/pairing.json` from arbitrary shell commands running as the same OS user. If strict process isolation is required, run the relay under a dedicated service account via `/Library/LaunchDaemons/` and expose only `notify-relay.sock` to a restricted group (`0660`).
 

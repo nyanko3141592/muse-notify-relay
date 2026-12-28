@@ -28,6 +28,7 @@ const PY = cfg.resolved.venvPython;
 const KC_HELPER = cfg.resolved.keychainHelper;
 
 const TEST_SESSION_UUID = "11111111-1111-4111-8111-111111111111";
+const TEST_ORIGIN_SESSION_UUID = "22222222-2222-4222-8222-222222222222";
 
 function runOrThrow(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: "utf8", ...opts });
@@ -315,6 +316,8 @@ async def run_async_tests():
 
         ident = mg_identity.load_or_create()
         test_sid = ${JSON.stringify(TEST_SESSION_UUID)}
+        origin_sid = ${JSON.stringify(TEST_ORIGIN_SESSION_UUID)}
+        direct_ledger_file = tmp / "direct-routing-ledger.json"
         svc = MuseRelayService(
             identity=ident,
             executor=HealthOnlyExecutor(Account.current()),
@@ -323,6 +326,7 @@ async def run_async_tests():
             display_name="MuseRelay-Test",
             notify_session_id=test_sid,
             notify_socket_path=notify_sock,
+            ledger_path=direct_ledger_file,
         )
         fake_session = FakeLinkSession()
         svc._routable = lambda: fake_session
@@ -350,9 +354,25 @@ async def run_async_tests():
                 "session_id": "hijacked",
             })
             assert r3["ok"] is False and "forbidden_fields" in r3["error"]
+            r3b = await rpc_unix(notify_sock, {
+                "op": "send_verified_event",
+                "eventRefId": "evt-20261225-abcdef123457",
+                "category": "完了",
+                "dedupKey": "dk-1234567890abcde0",
+                "originSessionId": origin_sid,
+            })
+            assert r3b["ok"] is False and "forbidden_fields" in r3b["error"]
+            r3c = await rpc_unix(notify_sock, {
+                "op": "send_verified_event",
+                "eventRefId": "evt-20261225-abcdef123458",
+                "category": "完了",
+                "dedupKey": "dk-1234567890abcde1",
+                "sessionId": origin_sid,
+            })
+            assert r3c["ok"] is False and "forbidden_fields" in r3c["error"]
 
-            # Valid verified event delivers strictly fixed template to fixed side-chat UUID
-            # and extracts messageId from LinkSession.send_chat()'s nested response.result.message_id
+            # Valid verified event delivers strictly fixed template to fallback side-chat UUID
+            # when not present in ledger, and extracts messageId from nested response.result.message_id
             n_res = await rpc_unix(notify_sock, {
                 "op": "send_verified_event",
                 "eventRefId": "evt-20261225-112233445566",
@@ -361,12 +381,128 @@ async def run_async_tests():
             })
             assert n_res["ok"] is True and n_res["deliveryState"] == "sent_acked"
             assert n_res["sessionId"] == test_sid
+            assert n_res["routing"] == "fallback_session"
             assert n_res["messageId"] == "user-msg-1"
             assert n_res["httpStatus"] == 200
             assert n_res["template"] == "[MUSE-RELAY-EVENT] ref=evt-20261225-112233445566 status=完了"
             assert len(fake_session.sent) == 1
             assert fake_session.sent[0]["device"] is None
             assert fake_session.sent[0]["session_id"] == test_sid
+
+            # Direct originSessionId routing via trusted ledger (NO session field over socket)
+            direct_work = tmp / "direct-work"
+            direct_work.mkdir()
+            direct_progress = direct_work / "PROGRESS.md"
+            direct_progress.write_text("# Direct Routing\\nDone.\\n", encoding="utf-8")
+            direct_t3 = {
+                "threadId": "mcp:direct-thread-1",
+                "latestRunId": "run:thread:mcp%3Adirect-thread-1:ordinal:1",
+                "status": "completed",
+                "providerInstanceId": "provider-direct",
+                "model": "model-direct",
+                "error": None,
+            }
+            loop = asyncio.get_running_loop()
+
+            async def send_via_real_socket(ctrl_obj, **kwargs):
+                return await asyncio.to_thread(ctrl_obj.verify_and_relay, **kwargs)
+
+            direct_ctrl = NotifyRelayController(
+                ledger_path=direct_ledger_file,
+                notify_socket_path=notify_sock,
+                t3_show_runner=lambda tid: dict(direct_t3),
+            )
+            # Invalid originSessionId is rejected at register-dispatch time
+            bad_reg = direct_ctrl.register_dispatch(
+                task_id="task-bad-origin",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:0",
+                origin_session_id="not-a-uuid",
+                work_dir=str(direct_work),
+            )
+            assert bad_reg["ok"] is False and bad_reg["error"] == "invalid_originSessionId"
+
+            # 1) Registered with originSessionId -> delivers directly to origin_sid
+            ok_reg = direct_ctrl.register_dispatch(
+                task_id="task-direct-origin",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:1",
+                assigned_provider="provider-direct",
+                assigned_model="model-direct",
+                origin_channel="side-chat:direct-target",
+                origin_session_id=origin_sid,
+                work_dir=str(direct_work),
+                progress_path=str(direct_progress),
+                revision="r1",
+            )
+            assert ok_reg["ok"] is True and ok_reg["dispatch"]["originSessionId"] == origin_sid
+            direct_progress.write_text("# Direct Routing\\nCompleted after dispatch.\\n", encoding="utf-8")
+            direct_res = await send_via_real_socket(
+                direct_ctrl,
+                task_id="task-direct-origin",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:1",
+            )
+            assert direct_res["ok"] is True and direct_res["outcome"] == "sent_acked"
+            assert direct_res["sessionId"] == origin_sid
+            assert direct_res["routing"] == "origin_session"
+            assert fake_session.sent[-1]["session_id"] == origin_sid
+            assert fake_session.sent[-1]["message"] == f"[MUSE-RELAY-EVENT] ref={direct_res['eventRefId']} status=完了"
+            shown_direct = direct_ctrl.show_event(direct_res["eventRefId"])
+            assert shown_direct["ok"] is True
+            assert shown_direct["event"]["dispatchSnapshot"]["originSessionId"] == origin_sid
+            assert shown_direct["event"]["delivery"]["sessionId"] == origin_sid
+            assert shown_direct["event"]["delivery"]["routing"] == "origin_session"
+
+            # 2) Registered WITHOUT originSessionId -> falls back to fixed test_sid
+            direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:2"
+            fb_reg = direct_ctrl.register_dispatch(
+                task_id="task-direct-fallback",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:2",
+                assigned_provider="provider-direct",
+                assigned_model="model-direct",
+                origin_channel="main",
+                work_dir=str(direct_work),
+                progress_path=str(direct_progress),
+                revision="r1",
+            )
+            assert fb_reg["ok"] is True and fb_reg["dispatch"]["originSessionId"] is None
+            direct_progress.write_text("# Direct Routing\\nFallback check.\\n", encoding="utf-8")
+            fb_res = await send_via_real_socket(
+                direct_ctrl,
+                task_id="task-direct-fallback",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:2",
+            )
+            assert fb_res["ok"] is True and fb_res["outcome"] == "sent_acked"
+            assert fb_res["sessionId"] == test_sid
+            assert fb_res["routing"] == "fallback_session"
+            assert fake_session.sent[-1]["session_id"] == test_sid
+
+            # 3) Corrupted non-UUID originSessionId in ledger fails closed (never falls back silently)
+            direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:3"
+            direct_ctrl.register_dispatch(
+                task_id="task-corrupt-origin",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:3",
+                assigned_provider="provider-direct",
+                assigned_model="model-direct",
+                work_dir=str(direct_work),
+                progress_path=str(direct_progress),
+                revision="r1",
+            )
+            raw_ledger = json.loads(direct_ledger_file.read_text(encoding="utf-8"))
+            raw_ledger["dispatches"]["run:thread:mcp%3Adirect-thread-1:ordinal:3"]["originSessionId"] = "corrupted-slug"
+            direct_ledger_file.write_text(json.dumps(raw_ledger), encoding="utf-8")
+            os.chmod(direct_ledger_file, 0o600)
+            corrupt_res = await send_via_real_socket(
+                direct_ctrl,
+                task_id="task-corrupt-origin",
+                thread_id="mcp:direct-thread-1",
+                run_id="run:thread:mcp%3Adirect-thread-1:ordinal:3",
+            )
+            assert corrupt_res["ok"] is False and corrupt_res["outcome"] == "invalid_origin_session_id"
 
             # LinkSession HTTP 400 error details & status are surfaced transparently
             fake_session.next_reply = {
@@ -656,6 +792,24 @@ function testBundledSkillAndLaneCli() {
   const laneNotifyBin = path.join(PROJECT_ROOT, "bin", "lane-notify");
   const badSub = spawnSync(laneNotifyBin, ["register-dispatch"], { encoding: "utf8" });
   assert.equal(badSub.status, 2);
+  const badSessionFlag = spawnSync(
+    laneNotifyBin,
+    [
+      "submit",
+      "--task-id",
+      "t1",
+      "--thread-id",
+      "mcp:1",
+      "--run-id",
+      "r1",
+      "--status",
+      "completed",
+      "--origin-session-id",
+      TEST_ORIGIN_SESSION_UUID,
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(badSessionFlag.status, 2, "lane-notify submit must reject --origin-session-id");
   const helpOut = runOrThrow(laneNotifyBin, ["--help"]);
   for (const term of ["mgst_", "sdk_token", "pairing.json", "notify-relay.sock"]) {
     assert.ok(!helpOut.stdout.includes(term));
@@ -939,6 +1093,23 @@ sys.exit(1)
   };
 
   try {
+    const badOriginRes = spawnSync(
+      "bash",
+      [
+        path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"),
+        "--project",
+        workDir,
+        "--prompt",
+        "Should fail before dispatch",
+        "--origin-session-id",
+        "not-a-uuid",
+        "--no-watch",
+      ],
+      { env, encoding: "utf8" }
+    );
+    assert.notEqual(badOriginRes.status, 0, "t3-dispatch.sh must reject non-UUID --origin-session-id");
+    assert.ok(badOriginRes.stdout.includes("invalid_originSessionId"));
+
     const startRes = JSON.parse(
       runOrThrow(
         "bash",
@@ -950,6 +1121,8 @@ sys.exit(1)
           "Write smoke output",
           "--origin",
           "side-chat:demo-origin",
+          "--origin-session-id",
+          TEST_ORIGIN_SESSION_UUID,
           "--progress",
           path.join(workDir, "PROGRESS.md"),
           "--artifact",
@@ -968,6 +1141,7 @@ sys.exit(1)
     assert.equal(startRes.threadId, "mcp:mock-thread-1");
     assert.equal(startRes.runId, "run:thread:mcp%3Amock-thread-1:ordinal:1");
     assert.equal(startRes.originChannel, "side-chat:demo-origin");
+    assert.equal(startRes.originSessionId, TEST_ORIGIN_SESSION_UUID);
     assert.equal(startRes.expectedArtifacts.length, 1);
 
     const sendRes = JSON.parse(
@@ -986,6 +1160,8 @@ sys.exit(1)
           "Follow-up turn",
           "--origin",
           "side-chat:demo-origin",
+          "--origin-session-id",
+          TEST_ORIGIN_SESSION_UUID,
           "--provider",
           "antigravity",
           "--model",
@@ -1000,15 +1176,18 @@ sys.exit(1)
     assert.equal(sendRes.ok, true);
     assert.equal(sendRes.runId, "run:thread:mcp%3Amock-thread-1:ordinal:2");
     assert.equal(sendRes.supersededRunId, "run:thread:mcp%3Amock-thread-1:ordinal:1");
+    assert.equal(sendRes.originSessionId, TEST_ORIGIN_SESSION_UUID);
 
     const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
     assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:1"].superseded, true);
     assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:2"].originChannel, "side-chat:demo-origin");
+    assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:2"].originSessionId, TEST_ORIGIN_SESSION_UUID);
 
     return {
       startRegisteredOk: true,
       sendSupersededOk: true,
       autoTaskIdPrefixOk: true,
+      originSessionIdValidatedAndStoredOk: true,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
