@@ -1,6 +1,6 @@
 # muse-notify-relay
 
-[English](./README.md) | [日本語](./README.ja.md)
+[English](./README.md) | [日本語](./README.ja.md) | [使い方ガイド (EN/JA)](./USAGE.md)
 
 T3 Code などのコーディングエージェント実行レーン（Codex / Claude / Antigravity / OpenCode 等）が **完了・停止・失敗** したことを独立照合したうえで、[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) 経由で Muse の専用サイドチャットへプッシュ通知する、macOS 向けの単体リレーツールです。
 

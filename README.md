@@ -1,6 +1,6 @@
 # muse-notify-relay
 
-[English](./README.md) | [日本語](./README.ja.md)
+[English](./README.md) | [日本語](./README.ja.md) | [Usage Guide (EN/JA)](./USAGE.md)
 
 A standalone macOS relay that turns [Meta's Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) into a **verified reverse-webhook / push-notification bridge** from coding-agent lanes (T3 Code, Codex, Claude, Antigravity, OpenCode, etc.) back to Muse.
 
