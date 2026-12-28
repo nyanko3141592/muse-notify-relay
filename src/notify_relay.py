@@ -338,6 +338,7 @@ def _verify_artifacts(
     *,
     progress_override: str | None = None,
     declared_artifacts: list[str] | None = None,
+    expected_artifacts: list[str] | None = None,
 ) -> dict[str, Any]:
     work_dir_str = dispatch.get("workDir") or ""
     work_dir = Path(work_dir_str).expanduser().resolve() if work_dir_str else None
@@ -361,11 +362,27 @@ def _verify_artifacts(
         progress_updated = st.st_mtime >= (dispatched_epoch - 1.0)
         progress_sha = sha256_file_prefix(progress_path)
 
+    combined: list[tuple[str, str]] = []
+    seen_raw: dict[str, int] = {}
+    for src, raw_list in (("candidate", declared_artifacts or []), ("dispatch", expected_artifacts or [])):
+        for raw_art in raw_list:
+            if not raw_art or not isinstance(raw_art, str):
+                continue
+            cleaned = raw_art.strip()
+            if not cleaned:
+                continue
+            if cleaned in seen_raw:
+                idx = seen_raw[cleaned]
+                prev_path, prev_src = combined[idx]
+                if prev_src != src and prev_src != "candidate+dispatch":
+                    combined[idx] = (prev_path, "candidate+dispatch")
+                continue
+            seen_raw[cleaned] = len(combined)
+            combined.append((cleaned, src))
+
     verified_artifacts: list[dict[str, Any]] = []
     rejected_artifacts: list[str] = []
-    for raw_art in (declared_artifacts or []):
-        if not raw_art or not isinstance(raw_art, str):
-            continue
+    for raw_art, art_source in combined:
         p = Path(raw_art).expanduser()
         if not p.is_absolute() and work_dir:
             p = work_dir / p
@@ -376,6 +393,7 @@ def _verify_artifacts(
             st = p.stat()
             verified_artifacts.append({
                 "path": str(p.resolve()),
+                "source": art_source,
                 "exists": True,
                 "sizeBytes": st.st_size,
                 "sha256Prefix": sha256_file_prefix(p),
@@ -384,14 +402,18 @@ def _verify_artifacts(
         else:
             verified_artifacts.append({
                 "path": str(p),
+                "source": art_source,
                 "exists": False,
                 "sizeBytes": 0,
                 "sha256Prefix": None,
                 "updatedSinceDispatch": False,
             })
 
-    has_existing_artifact = any(a["exists"] for a in verified_artifacts)
-    evidence_ok = bool((progress_exists and progress_updated) or has_existing_artifact)
+    has_verified_artifact = any(
+        a["exists"] and (a["source"] != "dispatch" or a["updatedSinceDispatch"])
+        for a in verified_artifacts
+    )
+    evidence_ok = bool((progress_exists and progress_updated) or has_verified_artifact)
     return {
         "progressPath": str(progress_path) if progress_path else None,
         "progressWithinWorkDir": progress_within,
@@ -439,6 +461,7 @@ class NotifyRelayController:
         origin_channel: str = "main",
         work_dir: str = "",
         progress_path: str = "",
+        expected_artifacts: list[str] | None = None,
         revision: str = "r1",
         watcher_pid: int | None = None,
     ) -> dict[str, Any]:
@@ -453,6 +476,19 @@ class NotifyRelayController:
             if progress_path
             else (str(Path(resolved_work_dir) / "PROGRESS.md") if resolved_work_dir else "")
         )
+        normalized_artifacts: list[str] = []
+        for raw_art in (expected_artifacts or []):
+            if not raw_art or not isinstance(raw_art, str):
+                continue
+            cleaned = raw_art.strip()
+            if not cleaned:
+                continue
+            p = Path(cleaned).expanduser()
+            if not p.is_absolute() and resolved_work_dir:
+                p = Path(resolved_work_dir) / p
+            resolved_art = str(p.resolve())
+            if resolved_art not in normalized_artifacts:
+                normalized_artifacts.append(resolved_art)
 
         with self.ledger.locked():
             data = self.ledger.load()
@@ -473,6 +509,7 @@ class NotifyRelayController:
                 "originChannel": origin_channel.strip() or "main",
                 "workDir": resolved_work_dir,
                 "progressPath": resolved_progress,
+                "expectedArtifacts": normalized_artifacts,
                 "revision": revision.strip(),
                 "dispatchedAt": now_iso,
                 "superseded": False,
@@ -627,6 +664,7 @@ class NotifyRelayController:
             dispatch,
             progress_override=merged_progress,
             declared_artifacts=merged_artifacts,
+            expected_artifacts=list(dispatch.get("expectedArtifacts") or []),
         )
 
         category = TERMINAL_STATUS_TO_CATEGORY[t3_status]
@@ -740,6 +778,7 @@ class NotifyRelayController:
                         "originChannel": dispatch["originChannel"],
                         "workDir": dispatch["workDir"],
                         "progressPath": dispatch["progressPath"],
+                        "expectedArtifacts": list(dispatch.get("expectedArtifacts") or []),
                         "revision": dispatch["revision"],
                         "dispatchedAt": dispatch["dispatchedAt"],
                     },
@@ -926,7 +965,18 @@ class NotifyRelayController:
 
         with self.ledger.locked():
             data = self.ledger.load()
-            active_dispatches = [d for d in data["dispatches"].values() if not d.get("superseded")]
+            final_acked_runs = {
+                ev["dispatchSnapshot"]["runId"]
+                for ev in data["events"].values()
+                if ev.get("delivery", {}).get("state") == "sent_acked"
+                and not ev.get("evidenceDowngrade", False)
+                and ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
+            }
+            active_dispatches = [
+                d
+                for d in data["dispatches"].values()
+                if not d.get("superseded") and d.get("runId") not in final_acked_runs
+            ]
             retryable = [
                 ev
                 for ev in data["events"].values()
@@ -1006,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--origin", default="main")
     p_reg.add_argument("--work-dir", default="")
     p_reg.add_argument("--progress", default="")
+    p_reg.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
     p_reg.add_argument("--revision", default="r1")
 
     p_sub = sub.add_parser("submit-candidate", help="Submit a lane completion/stop/failure candidate")
@@ -1051,6 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
             origin_channel=args.origin,
             work_dir=args.work_dir,
             progress_path=args.progress,
+            expected_artifacts=args.artifact,
             revision=args.revision,
         )
     elif args.cmd == "submit-candidate":

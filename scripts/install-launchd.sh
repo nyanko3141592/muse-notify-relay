@@ -9,7 +9,7 @@ PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 VENV_PY="${PROJECT_DIR}/.venv/bin/python"
 KC_HELPER="${PROJECT_DIR}/build/MuseRelayKeychainHelper.app/Contents/MacOS/MuseRelayKeychainHelper"
 NODE_BIN="$(command -v node)"
-PATH_ENV="$(dirname "$NODE_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATH_ENV="${HOME}/.local/bin:$(dirname "$NODE_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 if [[ ! -x "$VENV_PY" ]]; then
   echo "Error: Python venv not found at ${VENV_PY}. Run: npm run setup:venv" >&2
@@ -130,3 +130,7 @@ echo "Launcher: ${KC_HELPER} exec-service"
 echo "Relay Socket: ${SOCKET_PATH} (fixed session=${NOTIFY_SESSION_ID:-UNSET})"
 echo "State Dir: ${STATE_DIR} (persists across reinstalls)"
 echo "Keychain Service (default token store): ${KEYCHAIN_SERVICE}"
+
+if [[ "${MUSE_RELAY_SKIP_RECONCILE:-0}" != "1" && -f "${PROJECT_DIR}/scripts/install-reconcile-launchd.sh" ]]; then
+  bash "${PROJECT_DIR}/scripts/install-reconcile-launchd.sh"
+fi

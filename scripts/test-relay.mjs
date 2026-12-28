@@ -574,6 +574,42 @@ async def run_async_tests():
             s503 = ctrl.verify_and_relay(task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7")
             assert s503["ok"] is False and s503["outcome"] == "retry_waiting" and s503["httpStatus"] == 503
 
+            # Dispatch-declared expectedArtifacts: updated artifact satisfies evidence; stale pre-existing does not
+            rpc_mode["mode"] = "ok"
+            art_dir = tmp / "expected-art-work"
+            art_dir.mkdir()
+            stale_art = art_dir / "stale.txt"
+            stale_art.write_text("old\\n", encoding="utf-8")
+            old_ts = time.time() - 3600
+            os.utime(stale_art, (old_ts, old_ts))
+            t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:8"
+            t3_state["status"] = "completed"
+            ctrl.register_dispatch(
+                task_id="task-exp-stale",
+                thread_id="mcp:thread-001",
+                run_id="run:thread:mcp%3Athread-001:ordinal:8",
+                assigned_provider="provider-a",
+                assigned_model="model-a",
+                origin_channel="side-chat:origin-alpha",
+                work_dir=str(art_dir),
+                expected_artifacts=[str(stale_art), "/etc/passwd"],
+                revision="r1",
+            )
+            stale_res = ctrl.verify_and_relay(task_id="task-exp-stale", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:8")
+            assert stale_res["ok"] is True and stale_res["category"] == "停止"
+            # Updating the expected artifact later lets reconcile deliver final 完了
+            stale_art.write_text("updated\\n", encoding="utf-8")
+            rec_dry = ctrl.reconcile_once(dry_run=True)
+            checked_runs = {d["runId"] for d in rec_dry["checkedDispatches"]}
+            # Already-delivered final run (ordinal:1) is excluded from reconcile, downgraded ordinal:8 is included
+            assert "run:thread:mcp%3Athread-001:ordinal:1" not in checked_runs
+            assert "run:thread:mcp%3Athread-001:ordinal:8" in checked_runs
+            fresh_res = ctrl.verify_and_relay(task_id="task-exp-stale", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:8")
+            assert fresh_res["ok"] is True and fresh_res["category"] == "完了"
+            shown_exp = ctrl.show_event(fresh_res["eventRefId"])
+            assert shown_exp["event"]["dispatchSnapshot"]["originChannel"] == "side-chat:origin-alpha"
+            assert any(p.endswith("/etc/passwd") for p in shown_exp["event"]["artifactVerification"]["rejectedOutsideWorkDir"])
+
             print(json.dumps({
                 "ok": True,
                 "healthOnlyExecutorVerified": True,
@@ -708,7 +744,7 @@ function testFreshEnvironment() {
       ],
       { env: freshEnv }
     );
-    for (const cmd of ["muse-relay", "lane-notify", "t3-lane-relay", "t3-dispatch-watch"]) {
+    for (const cmd of ["muse-relay", "lane-notify", "t3-lane-relay", "t3-dispatch-watch", "t3-dispatch"]) {
       assert.ok(fs.existsSync(path.join(freshBinDir, cmd)), `missing installed CLI: ${cmd}`);
     }
     assert.ok(fs.existsSync(path.join(freshSkillDir, "lane-completion-notify", "SKILL.md")));
@@ -849,14 +885,145 @@ asyncio.run(main())
   }
 }
 
+function testDispatchWrapperScript() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-relay-dispatch-"));
+  const workDir = path.join(tmpDir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const ledgerPath = path.join(tmpDir, "relay-ledger.json");
+  const logsDir = path.join(tmpDir, "logs");
+  const mockT3 = path.join(tmpDir, "mock-t3");
+  fs.writeFileSync(
+    mockT3,
+    `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["thread", "start"]:
+    print(json.dumps({
+        "threadId": "mcp:mock-thread-1",
+        "runId": "run:thread:mcp%3Amock-thread-1:ordinal:1",
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-neon",
+    }))
+    sys.exit(0)
+if args[:2] == ["thread", "send"]:
+    if "--provider" in args or "--model" in args:
+        sys.stderr.write("Unrecognized flag in thread send\\n")
+        sys.exit(2)
+    print(json.dumps({
+        "threadId": args[2],
+        "runId": "run:thread:mcp%3Amock-thread-1:ordinal:2",
+    }))
+    sys.exit(0)
+if args[:2] == ["thread", "show"]:
+    print(json.dumps({
+        "thread": {
+            "threadId": args[-1],
+            "latestRunId": "run:thread:mcp%3Amock-thread-1:ordinal:2",
+            "status": "running",
+            "providerInstanceId": "antigravity",
+            "model": "gemini-4-neon",
+        }
+    }))
+    sys.exit(0)
+sys.exit(1)
+`,
+    { mode: 0o755 }
+  );
+
+  const env = {
+    ...process.env,
+    MUSE_RELAY_IGNORE_LOCAL_CONFIG: "1",
+    MUSE_RELAY_LEDGER: ledgerPath,
+    MUSE_RELAY_LOGS_DIR: logsDir,
+    T3_BIN: mockT3,
+  };
+
+  try {
+    const startRes = JSON.parse(
+      runOrThrow(
+        "bash",
+        [
+          path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"),
+          "--project",
+          workDir,
+          "--prompt",
+          "Write smoke output",
+          "--origin",
+          "side-chat:demo-origin",
+          "--progress",
+          path.join(workDir, "PROGRESS.md"),
+          "--artifact",
+          path.join(workDir, "out.txt"),
+          "--provider",
+          "antigravity",
+          "--model",
+          "gemini-4-neon",
+          "--no-watch",
+        ],
+        { env }
+      ).stdout.trim()
+    );
+    assert.equal(startRes.ok, true);
+    assert.ok(startRes.taskId.startsWith("task-"));
+    assert.equal(startRes.threadId, "mcp:mock-thread-1");
+    assert.equal(startRes.runId, "run:thread:mcp%3Amock-thread-1:ordinal:1");
+    assert.equal(startRes.originChannel, "side-chat:demo-origin");
+    assert.equal(startRes.expectedArtifacts.length, 1);
+
+    const sendRes = JSON.parse(
+      runOrThrow(
+        "bash",
+        [
+          path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"),
+          "send",
+          "--task-id",
+          startRes.taskId,
+          "--thread-id",
+          "mcp:mock-thread-1",
+          "--work-dir",
+          workDir,
+          "--prompt",
+          "Follow-up turn",
+          "--origin",
+          "side-chat:demo-origin",
+          "--provider",
+          "antigravity",
+          "--model",
+          "gemini-4-neon",
+          "--revision",
+          "r2",
+          "--no-watch",
+        ],
+        { env }
+      ).stdout.trim()
+    );
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.runId, "run:thread:mcp%3Amock-thread-1:ordinal:2");
+    assert.equal(sendRes.supersededRunId, "run:thread:mcp%3Amock-thread-1:ordinal:1");
+
+    const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
+    assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:1"].superseded, true);
+    assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:2"].originChannel, "side-chat:demo-origin");
+
+    return {
+      startRegisteredOk: true,
+      sendSupersededOk: true,
+      autoTaskIdPrefixOk: true,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function main() {
   const keychain = testKeychainAndSafeMigration();
   const execService = testRealExecServiceProcess();
   const serviceAndRelay = testPythonServiceAndRelay();
   const skillAndCli = testBundledSkillAndLaneCli();
   const freshEnv = testFreshEnvironment();
+  const dispatchWrapper = testDispatchWrapperScript();
   const step4AutoVerify = testStep4WaitAndLiveVerifier();
-  console.log(JSON.stringify({ ok: true, keychain, execService, serviceAndRelay, skillAndCli, freshEnv, step4AutoVerify }, null, 2));
+  console.log(JSON.stringify({ ok: true, keychain, execService, serviceAndRelay, skillAndCli, freshEnv, dispatchWrapper, step4AutoVerify }, null, 2));
 }
 
 main();

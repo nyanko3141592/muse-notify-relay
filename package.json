@@ -29,13 +29,15 @@
     "muse-relay": "./bin/muse-relay",
     "lane-notify": "./bin/lane-notify",
     "t3-lane-relay": "./bin/t3-lane-relay",
-    "t3-dispatch-watch": "./bin/t3-dispatch-watch"
+    "t3-dispatch-watch": "./bin/t3-dispatch-watch",
+    "t3-dispatch": "./scripts/t3-dispatch.sh"
   },
   "scripts": {
     "setup:venv": "bash scripts/setup-venv.sh",
     "build:ble": "bash scripts/build-ble.sh",
     "build:keychain": "bash scripts/build-keychain-helper.sh",
     "install:service": "bash scripts/install-launchd.sh",
+    "install:reconcile": "bash scripts/install-reconcile-launchd.sh",
     "uninstall:service": "bash scripts/uninstall-launchd.sh",
     "install:all": "bash scripts/install.sh",
     "setup": "node src/cli.mjs setup",

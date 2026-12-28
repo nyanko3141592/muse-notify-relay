@@ -15,6 +15,7 @@ Muse（依頼元アシスタント）から依頼されたタスクが **完了�
 ## 適用条件
 
 - **使うとき**：Muse 経由で発注されたタスクで、対象作業フォルダに `PROGRESS.md` があり、完了・ユーザー操作待ち停止・エラー失敗のいずれかでターンを終えるとき。
+  - **発注側の前提**：通知対象となるのは標準発注ラッパー `scripts/t3-dispatch.sh`（または `~/.local/bin/t3-dispatch`）経由で起動され、`run_id`・`--origin`・`PROGRESS.md`／期待成果物が台帳登録されたランです（未登録ランは `rejected` になります）。
 - **使わないとき**：Muse 依頼ではない単独作業、途中経過だけのメモ、または `task-id`／`thread-id`／`run-id` が与えられていない雑談・単発質問。
 
 ## 手順
@@ -50,7 +51,7 @@ lane-notify submit \
 | `outcome` | 意味 | レーンの次の動作 |
 |---|---|---|
 | `sent_acked` | 中継が T3・成果物を照合し通知を受理済み | そのままターンを終了する（検収合格とはみなさない） |
-| `deferred_still_running` | 現ランが T3 上で実行中のため候補として保留 | 正常。再試行せずそのままターンを終了する（終了確定後に中継ウォッチャーまたは定期監視が確定通知する） |
+| `deferred_still_running` | 現ランが T3 上で実行中のため候補メタデータを保留 | 正常。再試行せずそのままターンを終了する（終了確定後に単発ウォッチャーまたは定期 `reconcile` が確定通知する） |
 | `duplicate_suppressed` | 同一 `(taskId, runId, terminalStatus, revision)` で既報 | 再送不要。ターンを終了する |
 | `retry_waiting` / `pending_watchdog_recovery` / `send_unknown_requires_history_check` | 接続断または応答不明のため中継側で保留／定期監視へ引継ぎ | 再送ループや別経路送信を試みず、`PROGRESS.md` 確定済みのまま終了する |
 | `rejected` またはコマンド失敗 | 未登録の発注・旧版・担当不一致・入力不正 | 理由を `PROGRESS.md` に 1 行追記し、定期監視に委ねて終了する |

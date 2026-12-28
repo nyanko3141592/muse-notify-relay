@@ -144,6 +144,9 @@ for cmd in muse-relay lane-notify t3-lane-relay t3-dispatch-watch; do
   run_step ln -sfn "$src" "$dst"
   echo "  linked: ${dst} -> ${src}"
 done
+run_step chmod +x "${PROJECT_DIR}/scripts/t3-dispatch.sh"
+run_step ln -sfn "${PROJECT_DIR}/scripts/t3-dispatch.sh" "${BIN_DIR}/t3-dispatch"
+echo "  linked: ${BIN_DIR}/t3-dispatch -> ${PROJECT_DIR}/scripts/t3-dispatch.sh"
 
 CANONICAL_SKILL="${PROJECT_DIR}/skills/lane-completion-notify"
 SKILL_TARGETS=()

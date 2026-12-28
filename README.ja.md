@@ -57,11 +57,11 @@ T3 Code などのコーディングエージェント実行レーン（Codex / C
 | 統合 CLI | [`bin/muse-relay`](./bin/muse-relay) | `setup` / `status` / `token` / `pair` / `test-ble` / `verify` / `install` / `uninstall` 等 |
 | レーン専用 CLI | [`bin/lane-notify`](./bin/lane-notify) | 実行レーンに公開する `submit` 専用インターフェース |
 | 照合・復旧 CLI | [`bin/t3-lane-relay`](./bin/t3-lane-relay) | `show` / `list-pending` / `reconcile` / `mark-inspected` / `confirm-undelivered` |
-| 発注・待機ラッパー | [`bin/t3-dispatch-watch`](./bin/t3-dispatch-watch) | 公開 `t3` CLI での発注＋ラン終了まで見守る単発デタッチウォッチャー |
+| 発注・待機ラッパー | [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh), [`bin/t3-dispatch-watch`](./bin/t3-dispatch-watch) | 標準発注ラッパー（`t3 thread start\|send` → `register-dispatch` → 単発デタッチウォッチャー起動を一括実行） |
 | レーン共通スキル | [`skills/lane-completion-notify/SKILL.md`](./skills/lane-completion-notify/SKILL.md) | 完了・停止・失敗時の `PROGRESS.md` 確定→`lane-notify submit` 手順 |
 | Keychain ヘルパー | [`swift/MuseRelayKeychainHelper.swift`](./swift/MuseRelayKeychainHelper.swift) | 自己専用 ACL 付き Keychain 保管＆匿名パイプ FD 起動（値ダンプ系コマンドなし） |
 | BLE ペアリング補助 | [`swift/MuseBLEBridge.swift`](./swift/MuseBLEBridge.swift) | macOS CoreBluetooth GATT ペリフェラル実装（初回登録用） |
-| 導入・常駐スクリプト | [`scripts/install.sh`](./scripts/install.sh), [`scripts/install-launchd.sh`](./scripts/install-launchd.sh), [`scripts/uninstall-launchd.sh`](./scripts/uninstall-launchd.sh) | `.venv` 構築、Swift アプリビルド、CLI／スキルリンク、LaunchAgent 登録・解除 |
+| 導入・常駐スクリプト | [`scripts/install.sh`](./scripts/install.sh), [`scripts/install-launchd.sh`](./scripts/install-launchd.sh), [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh), [`scripts/uninstall-launchd.sh`](./scripts/uninstall-launchd.sh) | `.venv` 構築、Swift アプリビルド、CLI／スキルリンク、常駐リレー＆定期 `reconcile` LaunchAgent 登録・解除 |
 | 設定・env サンプル | [`config.example.json`](./config.example.json), [`examples/muse.env.example`](./examples/muse.env.example) | 非秘密設定の既定値と任意環境変数上書きのテンプレート |
 
 ---
@@ -144,20 +144,23 @@ muse-relay verify --live
 
 ## 日常の使い方
 
-### 1. オーケストレーター側：発注＋単発ウォッチャー起動
+### 1. オーケストレーター側：標準発注ラッパー＋単発ウォッチャー起動
+
+発注時は生の `t3 thread start` を使わず、[`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
 
 ```bash
-t3-dispatch-watch start \
-  --task-id "task-001" \
+t3-dispatch start \
   --project "/path/to/workspace" \
   --prompt "実装内容..." \
   --provider "claudeAgent" \
   --origin "main" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/REPORT.md" \
   --revision "r1"
 ```
 
-- 既存スレッドへの追加発注は `t3-dispatch-watch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."` を使用します。
-- ウォッチャーは対象ランの終了（または新版への置き換え）と同時に終了し、常時グローバルポーリングは行いません。
+- 既存スレッドへの追加発注は `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."` を使用します。
+- 単発ウォッチャーは対象ランの終了（または新版への置き換え）と同時に終了し、取りこぼしや 4 時間超のランは 10 分間隔の定期 `reconcile` LaunchAgent（`local.muse-notify-relay.reconcile`、`scripts/install-reconcile-launchd.sh`）が回収します。
 
 ### 2. 実行レーン側：完了・停止・失敗の候補提出
 

@@ -17,7 +17,7 @@
 
 | Role | Entry Point | Responsibilities | Prohibited |
 |---|---|---|---|
-| **Orchestrator (Muse assistant)** | `t3-dispatch-watch`, `t3-lane-relay` | Register dispatches (`--origin`, `--work-dir`, `--revision`), inspect verified events via `show`, mark inspected, report back to the requester chat | Relying on lane self-reports without independent verification |
+| **Orchestrator (Muse assistant)** | `scripts/t3-dispatch.sh` (`t3-dispatch`), `t3-lane-relay` | Always dispatch via the standard wrapper (`--origin`, `--progress`, `--artifact`, `--revision`), inspect verified events via `show`, mark inspected, report back to the requester chat | Starting raw `t3 thread start` without registering in the ledger, or relying on lane self-reports without independent verification |
 | **Execution lane (T3 coding agent)** | `skills/lane-completion-notify/SKILL.md`, `lane-notify submit` | Finalize `PROGRESS.md`, submit structured candidate metadata once at terminal boundaries (`completed` / `stopped` / `failed`) | Reading tokens/Keychain/pairing files/sockets, sending free-form messages, polling for delivery |
 | **Local relay (`local.muse-notify-relay`)** | `notify-relay.sock` (`0600`), `MuseRelayKeychainHelper` | Independently verify via `t3 thread show --json` + local `PROGRESS.md`/artifacts, deduplicate, push fixed-template alert over WSS to the single fixed UUID side chat | Accepting arbitrary text, overriding destination `session_id`, executing remote shell/file commands |
 
@@ -32,15 +32,16 @@ Understanding the exact boundaries of the current implementation prevents missed
 - **Ledger registration is strictly required for all notifications**:
   - `verify_and_relay()` in [`src/notify_relay.py`](./src/notify_relay.py) looks up `dispatches[run_id]` in `~/.muse-relay/relay-ledger.json` first. Any unregistered `run_id` is immediately rejected with `outcome: "rejected", error: "unregistered_dispatch"`.
   - `t3-lane-relay reconcile` iterates **only** over non-superseded `dispatches` and eligible retryable `events` already recorded in `relay-ledger.json`. It does **not** scan `t3 thread list` to discover threads launched outside the relay.
-  - **Consequence**: T3 threads started *before* this relay was deployed — or launched directly via plain `t3 thread start` / MCP `t3_thread_launch` without `t3-dispatch-watch` or `t3-lane-relay register-dispatch` — **will NOT produce notifications automatically** (neither via `reconcile` nor via `lane-notify submit`) unless the orchestrator explicitly registers them with `t3-lane-relay register-dispatch`.
+  - **Consequence**: T3 threads started *before* this relay was deployed — or launched directly via plain `t3 thread start` / MCP `t3_thread_launch` without [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (`t3-dispatch`) or `t3-lane-relay register-dispatch` — **will NOT produce notifications automatically** (neither via `reconcile` nor via `lane-notify submit`) unless the orchestrator explicitly registers them with `t3-lane-relay register-dispatch`. Therefore, **orchestrators must always dispatch new/follow-up runs through `scripts/t3-dispatch.sh` (or `~/.local/bin/t3-dispatch`)**.
 - **For ledger-registered dispatches, is `lane-notify submit` strictly mandatory?**
-  - **Not strictly required to fire a notification**, because `t3-dispatch-watch start|send` spawns a detached per-run watcher (`t3-dispatch-watch watch`, default lifetime `watchMaxSec = 14400` s / 4 hours) that monitors `t3 thread show --json` until a terminal status is reached, and `t3-lane-relay reconcile` can also sweep registered dispatches.
-  - **However, lane submission + `PROGRESS.md` finalization are operationally required for accurate `completed` verification**:
-    - When T3 reports `status = completed`, the relay checks `_verify_artifacts()`: either `PROGRESS.md` must have an `mtime >= dispatchedAt - 1s`, or at least one declared `--artifact` file inside `workDir` must exist. If neither holds, the relay automatically downgrades the event to `completed_missing_evidence` (category `停止` / stopped).
-    - Calling `lane-notify submit` records `--progress` and `--artifact` paths under `candidates[run_id]` in the ledger. Even when called while the lane's own T3 run is still active (returning `deferred_still_running`), those declared paths are preserved and reused when the watcher or `reconcile` verifies the finished run.
-- **Additional `reconcile` & watchdog constraints**:
-  - `muse-notify-relay` intentionally does **not** install a global polling daemon. Unless you wire `t3-lane-relay reconcile` into your own periodic watchdog / cron / LaunchAgent, recovery relies on the per-run watcher (4 h cap), post-completion `lane-notify submit`, or manual `reconcile`.
-  - `reconcile` only retries events in `pending_send` or `retry_waiting` with `attempts < maxRetryAttempts` (default `3`). Events in `pending_watchdog_recovery` (retry cap reached), `send_unknown` (timeout / ambiguous ack), `rejected_permanent` (permanent 4xx), or `blocked_no_session_id` are **never auto-resent**; inspect them with `t3-lane-relay list-pending`.
+  - **Not strictly required to fire a notification**, because `scripts/t3-dispatch.sh` (`t3-dispatch-watch`) atomically registers `run_id`, `--origin`, `--progress`, and repeatable `--artifact` paths and spawns a detached per-run watcher (`t3-dispatch-watch watch`, default lifetime `watchMaxSec = 14400` s / 4 hours) that monitors `t3 thread show --json` until a terminal status is reached; the periodic `reconcile` LaunchAgent (`local.muse-notify-relay.reconcile`) also sweeps registered dispatches every 10 minutes.
+  - **However, `PROGRESS.md` finalization and/or updating the declared `--artifact` files are required for `完了` (`completed`) verification**:
+    - When T3 reports `status = completed`, the relay checks `_verify_artifacts()`: either `PROGRESS.md` must have an `mtime >= dispatchedAt - 1s`, or a candidate-submitted `--artifact` exists, or a dispatch-declared `--artifact` (`expectedArtifacts`) exists and was updated since `dispatchedAt`. If none holds, the relay automatically downgrades the event to `completed_missing_evidence` (category `停止` / stopped).
+    - Calling `lane-notify submit` additionally records lane-declared `--progress` and `--artifact` paths under `candidates[run_id]` in the ledger. Even when called while the lane's own T3 run is still active (returning `deferred_still_running`), those declared paths are preserved and reused when the watcher or periodic `reconcile` verifies the finished run.
+- **Periodic `reconcile` LaunchAgent & watchdog constraints**:
+  - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh) (also invoked by `scripts/install-launchd.sh`) installs a GUI-session LaunchAgent (`local.muse-notify-relay.reconcile`) that runs [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh) (`t3-lane-relay reconcile`) every **600 seconds (10 minutes)** and appends timestamped JSON records to `~/.muse-relay/logs/reconcile.log` (stderr: `reconcile.err.log`).
+  - Why 10 minutes (`StartInterval = 600`): immediate completions are handled in seconds by the per-run detached watcher; 10 minutes bounds recovery latency for >4 h runs, crashed watchers, or brief outages within ≤10 minutes while keeping idle background overhead minimal.
+  - `reconcile` skips dispatches that already have a final non-downgraded `sent_acked` event, and only retries events in `pending_send` or `retry_waiting` with `attempts < maxRetryAttempts` (default `3`). Events in `pending_watchdog_recovery` (retry cap reached), `send_unknown` (timeout / ambiguous ack), `rejected_permanent` (permanent 4xx), or `blocked_no_session_id` are **never auto-resent**; inspect them with `t3-lane-relay list-pending`.
 
 #### 2.2 Do tasks dispatched from another side chat report back to that original chat? (Destination resolution)
 
@@ -107,32 +108,39 @@ lane-notify submit \
 
 ### 4. Orchestrator (Muse Assistant) Procedure
 
-#### 4.1 Dispatching a new run (recommended)
+#### 4.1 Standard dispatch procedure (always use `scripts/t3-dispatch.sh` / `t3-dispatch`)
 
-Use `t3-dispatch-watch` so the dispatch is atomically registered in `~/.muse-relay/relay-ledger.json` and paired with a bounded detached per-run watcher:
+Always use [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch` by `scripts/install.sh`) instead of raw `t3 thread start|send`. In one command it:
+1. Calls `t3 thread start|send --json`
+2. Immediately calls `register-dispatch` in `~/.muse-relay/relay-ledger.json` with `run_id`, `--origin`, `--progress`, and repeatable `--artifact`
+3. Spawns the detached per-run watcher (`t3-dispatch-watch watch`), backed up by the periodic `local.muse-notify-relay.reconcile` LaunchAgent
 
 ```bash
-# Start a new T3 thread
-t3-dispatch-watch start \
-  --task-id "task-20261229-01" \
+# Start a new T3 thread (auto-generates --task-id if omitted)
+t3-dispatch start \
   --project "/path/to/workspace" \
-  --prompt "Task brief (include task-id, thread-id/run-id instructions, PROGRESS.md path, and revision)..." \
+  --prompt "Task brief (include PROGRESS.md path, expected outputs, and revision)..." \
   --provider "antigravity" \
   --model "gemini-4-neon" \
   --origin "side-chat:<origin-chat-id-or-name>" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/OUTPUT.md" \
   --revision "r1"
 
 # Send a follow-up prompt to an existing T3 thread
-t3-dispatch-watch send \
+t3-dispatch send \
   --task-id "task-20261229-01" \
   --thread-id "mcp:..." \
   --work-dir "/path/to/workspace" \
   --prompt "Follow-up instruction..." \
   --origin "side-chat:<origin-chat-id-or-name>" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/OUTPUT.md" \
   --revision "r2"
 ```
 
 - Pass `--origin` explicitly whenever dispatching from a non-main side chat; omitting it stores `"main"`.
+- Pass `--progress` (defaults to `<workspace>/PROGRESS.md`) and repeatable `--artifact` for expected outputs inside the workspace. `--prompt-file <path>` (or `--prompt -` via stdin) is also supported for longer briefs.
 - Re-dispatching the same `--task-id` automatically marks the previous `runId` as `superseded: true` so stale runs cannot send conflicting notifications.
 - Use `--no-watch` only if you intentionally rely on lane submission + periodic `reconcile`.
 
@@ -167,13 +175,20 @@ t3-lane-relay show evt-20261229...
 t3-lane-relay mark-inspected evt-20261229... --note "verified and reported to origin"
 ```
 
-#### 4.4 Periodic watchdog / recovery sweep
+#### 4.4 Periodic `reconcile` LaunchAgent & manual recovery sweep
 
 ```bash
+# Install / reload the 10-minute periodic reconcile LaunchAgent (also installed by `muse-relay install`)
+bash scripts/install-reconcile-launchd.sh
+
+# Check periodic LaunchAgent state and recent reconcile runs
+launchctl print "gui/$(id -u)/local.muse-notify-relay.reconcile" | head -n 30
+tail -n 20 ~/.muse-relay/logs/reconcile.log
+
 # Inspect pending dispatches & retryable events without mutating ledger
 t3-lane-relay reconcile --dry-run
 
-# Run one-shot verification & eligible retries
+# Run one-shot verification & eligible retries manually
 t3-lane-relay reconcile
 
 # Check unsent (including send_unknown / pending_watchdog_recovery) and uninspected events
@@ -215,8 +230,9 @@ t3-lane-relay status
 t3-lane-relay list-pending
 t3-lane-relay reconcile --dry-run
 
-# 5. Inspect service and per-run watcher logs (never contains token values)
+# 5. Inspect service, periodic reconcile, and per-run watcher logs (never contains token values)
 tail -n 50 ~/.muse-relay/logs/service.err.log
+tail -n 50 ~/.muse-relay/logs/reconcile.log
 tail -n 50 ~/.muse-relay/logs/relay-watch.log
 ```
 
@@ -245,7 +261,7 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 
 | 役割 | 入口（CLI／スキル） | 責務 | 禁止事項 |
 |---|---|---|---|
-| **発注側（Muse アシスタント／オーケストレーター）** | `t3-dispatch-watch`, `t3-lane-relay` | 発注の台帳登録（`--origin`・`--work-dir`・`--revision`）、受信イベントの `show` 照会・検収記録（`mark-inspected`）、元依頼先チャットへの報告 | 独立照合なしでレーンの自己申告のみを鵜呑みにすること |
+| **発注側（Muse アシスタント／オーケストレーター）** | `scripts/t3-dispatch.sh`（`t3-dispatch`）, `t3-lane-relay` | 標準ラッパーで発注（`--origin`・`--progress`・`--artifact`・`--revision` を一括登録）、受信イベントの `show` 照会・検収記録（`mark-inspected`）、元依頼先チャットへの報告 | 生の `t3 thread start` で未登録のまま発注すること、独立照合なしでレーンの自己申告のみを鵜呑みにすること |
 | **実行レーン（T3 コーディングエージェント）** | `skills/lane-completion-notify/SKILL.md`, `lane-notify submit` | `PROGRESS.md` の確定・保存、区切り（`completed` / `stopped` / `failed`）到達時の候補メタデータ 1 回提出 | トークン・Keychain・ペアリング情報・ソケット参照、自由文送信、到達待ちポーリング |
 | **ローカル中継（`local.muse-notify-relay`）** | `notify-relay.sock` (`0600`), `MuseRelayKeychainHelper` | `t3 thread show --json` と `PROGRESS.md`／成果物の独立照合、重複排除、単一固定 UUID サイドチャットへの定型 WSS 通知 | 任意本文の受理、宛先 `session_id` の上書き、リモートシェル／ファイル操作の実行 |
 
@@ -260,15 +276,16 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 - **すべての通知において「台帳登録」が絶対前提**：
   - [`src/notify_relay.py`](./src/notify_relay.py) の `verify_and_relay()` は最初に台帳 `~/.muse-relay/relay-ledger.json` の `dispatches[run_id]` を参照します。未登録の `run_id` は **`outcome: "rejected"`, `error: "unregistered_dispatch"` で即座に拒否**されます。
   - `t3-lane-relay reconcile` が巡回する対象も、台帳にすでに登録されている有効な `dispatches`（`superseded=False`）と再送待ち `events` のみです。`t3 thread list` を総ざらいして未登録スレッドを自動発見する機能はありません。
-  - **結論**：この仕組みの整備前に始まった現在実行中の T3 スレッドや、`t3-dispatch-watch`／`t3-lane-relay register-dispatch` を通さずに通常の `t3 thread start` や MCP `t3_thread_launch` だけで起動したスレッドは、**完了しても `reconcile` 経由でも `lane-notify submit` 経由でも通知は届きません**。対象にするには、発注側が `t3-lane-relay register-dispatch` で台帳へ明示登録する必要があります。
+  - **結論**：この仕組みの整備前に始まった現在実行中の T3 スレッドや、[`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`t3-dispatch`）／`t3-lane-relay register-dispatch` を通さずに通常の `t3 thread start` や MCP `t3_thread_launch` だけで起動したスレッドは、**完了しても `reconcile` 経由でも `lane-notify submit` 経由でも通知は届きません**。対象にするには、発注側が `t3-lane-relay register-dispatch` で台帳へ明示登録する必要があります。**今後の新規・追加発注は必ず標準ラッパー `scripts/t3-dispatch.sh`（または `~/.local/bin/t3-dispatch`）を使用してください。**
 - **台帳登録済みスレッドでは、レーン自身の `lane-notify submit` は必須か？**
-  - **通知発火の絶対必須条件ではありません**。`t3-dispatch-watch start|send` で発注すると、ラン単位の単発デタッチウォッチャー（`t3-dispatch-watch watch`、既定上限 `watchMaxSec = 14400` 秒＝4 時間）が T3 の終了を監視して `verify_and_relay()` を発火します。また `t3-lane-relay reconcile` でも登録済み dispatch を回収できます。
-  - **ただし、正確な `完了` 判定のために、レーン側の `PROGRESS.md` 更新と `lane-notify submit` 提出は実運用上きわめて重要です**：
-    - T3 上で `status = completed` になっても、`_verify_artifacts()` が「`PROGRESS.md` が発注時刻（`dispatchedAt`）以降に更新されていること、または `workDir` 内の `--artifact` 成果物が実在すること」を検証します。証拠が欠けている場合、リレーは自動的に **`completed_missing_evidence`（区分：`停止`）へ格下げ**します。
-    - レーンが `lane-notify submit` を呼ぶと、`--progress` と `--artifact` の一覧が台帳の `candidates[run_id]` へ保存されます。レーン実行中に提出して `deferred_still_running` となった場合でも候補は保持され、後続のウォッチャーまたは `reconcile` が終了検知時に引き継いで照合に使います。
-- **Watchdog / `reconcile` まわりの制約**：
-  - 本リレーは意図的に常時グローバルポーリングデーモンを同梱していません。外部の定期監視（Watchdog／cron／LaunchAgent 等）へ `t3-lane-relay reconcile` を組み込むまでは、単発ウォッチャー（最大 4 時間）、ラン終了後の `lane-notify submit`、または手動での `reconcile` 実行が発火経路になります。
-  - `reconcile` が自動再送するのは `pending_send` または `retry_waiting` かつ `attempts < maxRetryAttempts`（既定 3 回）のイベントだけです。再送上限超過（`pending_watchdog_recovery`）、タイムアウトによる受理不明（`send_unknown`）、恒久 4xx（`rejected_permanent`）、宛先未設定（`blocked_no_session_id`）は自動再送されないため、`t3-lane-relay list-pending` で確認してください。
+  - **通知発火の絶対必須条件ではありません**。`scripts/t3-dispatch.sh`（内部で `t3-dispatch-watch` を実行）で発注すると、`run_id`・`--origin`・`--progress`・`--artifact` が即座に台帳登録され、ラン単位の単発デタッチウォッチャー（既定上限 `watchMaxSec = 14400` 秒＝4 時間）が T3 の終了を監視して `verify_and_relay()` を発火します。加えて定期 `reconcile` LaunchAgent（`local.muse-notify-relay.reconcile`）が 10 分間隔で登録済み dispatch を巡回回収します。
+  - **ただし、`完了` 判定には `PROGRESS.md` の更新または指定 `--artifact` の作成・更新が必須です**：
+    - T3 上で `status = completed` になっても、`_verify_artifacts()` が「`PROGRESS.md` が発注時刻（`dispatchedAt`）以降に更新されていること、またはレーン提出 `--artifact` が実在すること、または発注時指定の `--artifact`（`expectedArtifacts`）が `dispatchedAt` 以降に作成・更新されていること」を検証します。証拠が欠けている場合、リレーは自動的に **`completed_missing_evidence`（区分：`停止`）へ格下げ**します。
+    - レーンが `lane-notify submit` を呼ぶと、`--progress` と `--artifact` の一覧が台帳の `candidates[run_id]` へ保存されます。レーン実行中に提出して `deferred_still_running` となった場合でも候補は保持され、後続のウォッチャーまたは定期 `reconcile` が終了検知時に引き継いで照合に使います。
+- **定期 `reconcile` LaunchAgent と Watchdog まわりの制約**：
+  - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh)（`scripts/install-launchd.sh` からも自動呼出し）により、常駐リレーと同じ GUI セッション（`gui/<uid>`）で動作する LaunchAgent `local.muse-notify-relay.reconcile` が導入されます。**600 秒（10 分）間隔**で [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh)（`t3-lane-relay reconcile`）を実行し、タイムスタンプ付き JSON ログを `~/.muse-relay/logs/reconcile.log`（標準エラー：`reconcile.err.log`）へ出力します。
+  - **10 分間隔（`StartInterval = 600`）の選定理由**：通常の即時完了は単発ウォッチャーが数秒〜15 秒間隔で検知するため、定期 `reconcile` の役割は 4 時間超の長時間ラン・ウォッチャー異常終了・一時通信断からの安全な回収に限定されます。10 分間隔であれば取りこぼし時の遅延を最大 10 分以内に抑えつつ、待機時の負荷もごく軽量（1 日 144 回の軽量 JSON 確認のみ）に保てます。
+  - `reconcile` は既に最終確定の `sent_acked`（格下げなし）に達した dispatch を巡回対象から除外し、`pending_send` または `retry_waiting` かつ `attempts < maxRetryAttempts`（既定 3 回）のイベントだけを再送します。再送上限超過（`pending_watchdog_recovery`）、タイムアウトによる受理不明（`send_unknown`）、恒久 4xx（`rejected_permanent`）、宛先未設定（`blocked_no_session_id`）は自動再送されないため、`t3-lane-relay list-pending` で確認してください。
 
 #### 2.2 他のサイドチャットから発注したレーンでも、完了報告は元の依頼先チャットへ戻るか？（宛先解決の仕組みと制約）
 
@@ -335,32 +352,39 @@ lane-notify submit \
 
 ### 4. 発注側（Muse アシスタント／オーケストレーター）の手順
 
-#### 4.1 新規・追加発注（推奨：`t3-dispatch-watch`）
+#### 4.1 発注の標準手順（必須：`scripts/t3-dispatch.sh`／`t3-dispatch` を使用）
 
-`t3-dispatch-watch` 経由で発注すると、台帳 `~/.muse-relay/relay-ledger.json` への登録と単発デタッチウォッチャーの起動を一括で行います。
+新規・追加発注は生の `t3 thread start|send` を使わず、必ず [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`scripts/install.sh` により `~/.local/bin/t3-dispatch` へリンク済み）を使用してください。1 コマンドで次を一括実行します：
+1. `t3 thread start|send --json` でスレッド起動／追加指示
+2. 直後に `run_id`・`--origin`・`--progress`・`--artifact`（複数可）を `~/.muse-relay/relay-ledger.json` へ自動登録（`register-dispatch`）
+3. 単発デタッチウォッチャー（`t3-dispatch-watch watch`）を起動（万一取りこぼしても定期 `local.muse-notify-relay.reconcile` が 10 分間隔で回収）
 
 ```bash
-# 新規スレッドを発注
-t3-dispatch-watch start \
-  --task-id "task-20261229-01" \
+# 新規スレッドを発注（--task-id は省略すると自動採番）
+t3-dispatch start \
   --project "/path/to/workspace" \
-  --prompt "作業指示（task-id・PROGRESS.md パス・revision・完了時の共通スキル提出指示を含める）..." \
+  --prompt "作業指示（PROGRESS.md パス・成果物・revision・完了時の共通スキル提出指示を含める）..." \
   --provider "antigravity" \
   --model "gemini-4-neon" \
   --origin "side-chat:<元の依頼先チャット識別子>" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/OUTPUT.md" \
   --revision "r1"
 
 # 既存スレッドへ追加発注
-t3-dispatch-watch send \
+t3-dispatch send \
   --task-id "task-20261229-01" \
   --thread-id "mcp:..." \
   --work-dir "/path/to/workspace" \
   --prompt "追加指示..." \
   --origin "side-chat:<元の依頼先チャット識別子>" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/OUTPUT.md" \
   --revision "r2"
 ```
 
 - メインチャット以外のサイドチャットから発注するときは、必ず `--origin` に元の依頼先チャット識別子を明示してください（省略時は `"main"`）。
+- `--progress`（省略時は `<workspace>/PROGRESS.md`）と `--artifact`（複数回指定可）で期待成果物を登録できます。長文ブリーフは `--prompt-file <path>`（または `--prompt -` で標準入力）も使えます。
 - 同一 `--task-id` で再発注すると、前の `runId` は自動で `superseded: true` となり旧版の誤報を防ぎます。
 - 単発ウォッチャーを起動せずレーン提出＋定期 `reconcile` のみで運用する場合のみ `--no-watch` を付けます。
 
@@ -395,13 +419,20 @@ t3-lane-relay show evt-20261229...
 t3-lane-relay mark-inspected evt-20261229... --note "検収完了・元チャットへ報告済み"
 ```
 
-#### 4.4 定期監視（Watchdog）と未着・保留イベントの回収
+#### 4.4 定期 `reconcile` LaunchAgent と未着・保留イベントの回収
 
 ```bash
+# 10 分間隔の定期 reconcile LaunchAgent を導入／再読込（`muse-relay install` でも自動導入）
+bash scripts/install-reconcile-launchd.sh
+
+# 定期 LaunchAgent の状態と直近の reconcile ログを確認
+launchctl print "gui/$(id -u)/local.muse-notify-relay.reconcile" | head -n 30
+tail -n 20 ~/.muse-relay/logs/reconcile.log
+
 # 台帳を変更せずに未完了 dispatch・再送待ち件数を点検
 t3-lane-relay reconcile --dry-run
 
-# 単発回収（登録済み dispatch の再照合＋上限未満の再送実行）
+# 手動で単発回収を実行（登録済み dispatch の再照合＋上限未満の再送実行）
 t3-lane-relay reconcile
 
 # 未送信（send_unknown / pending_watchdog_recovery 含む）および未検収イベントの一覧確認
@@ -443,8 +474,9 @@ t3-lane-relay status
 t3-lane-relay list-pending
 t3-lane-relay reconcile --dry-run
 
-# 5. 常駐サービスおよび単発ウォッチャーのログ確認（トークン値は出力されない）
+# 5. 常駐サービス・定期 reconcile・単発ウォッチャーのログ確認（トークン値は出力されない）
 tail -n 50 ~/.muse-relay/logs/service.err.log
+tail -n 50 ~/.muse-relay/logs/reconcile.log
 tail -n 50 ~/.muse-relay/logs/relay-watch.log
 ```
 

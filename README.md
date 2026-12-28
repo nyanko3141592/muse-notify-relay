@@ -58,11 +58,11 @@ However, there is **no built-in return notification path** when a lane finishes,
 | Unified CLI | [`bin/muse-relay`](./bin/muse-relay) | `setup` / `status` / `token` / `pair` / `test-ble` / `verify` / `install` / `uninstall`, etc. |
 | Lane-facing CLI | [`bin/lane-notify`](./bin/lane-notify) | Restricted `submit`-only interface exposed to execution lanes |
 | Verification & recovery CLI | [`bin/t3-lane-relay`](./bin/t3-lane-relay) | `show` / `list-pending` / `reconcile` / `mark-inspected` / `confirm-undelivered` |
-| Dispatch & watch wrapper | [`bin/t3-dispatch-watch`](./bin/t3-dispatch-watch) | Public `t3` CLI dispatch wrapper + single detached per-run terminal watcher |
+| Dispatch & watch wrapper | [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh), [`bin/t3-dispatch-watch`](./bin/t3-dispatch-watch) | Standard orchestrator dispatch wrapper (`t3 thread start\|send` → `register-dispatch` → detached per-run watcher) |
 | Common lane skill | [`skills/lane-completion-notify/SKILL.md`](./skills/lane-completion-notify/SKILL.md) | Standard procedure for lanes to finalize `PROGRESS.md` and submit a candidate |
 | Keychain helper | [`swift/MuseRelayKeychainHelper.swift`](./swift/MuseRelayKeychainHelper.swift) | Self-only ACL Keychain storage & anonymous-pipe launcher (no token dump/get commands) |
 | BLE pairing bridge | [`swift/MuseBLEBridge.swift`](./swift/MuseBLEBridge.swift) | macOS CoreBluetooth GATT peripheral shim for one-time pairing |
-| Install & LaunchAgent scripts | [`scripts/install.sh`](./scripts/install.sh), [`scripts/install-launchd.sh`](./scripts/install-launchd.sh), [`scripts/uninstall-launchd.sh`](./scripts/uninstall-launchd.sh) | Builds `.venv` and Swift apps, links CLIs/skills, manages LaunchAgent |
+| Install & LaunchAgent scripts | [`scripts/install.sh`](./scripts/install.sh), [`scripts/install-launchd.sh`](./scripts/install-launchd.sh), [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh), [`scripts/uninstall-launchd.sh`](./scripts/uninstall-launchd.sh) | Builds `.venv` and Swift apps, links CLIs/skills, manages resident relay & periodic `reconcile` LaunchAgents |
 | Config & env templates | [`config.example.json`](./config.example.json), [`examples/muse.env.example`](./examples/muse.env.example) | Non-secret defaults and optional env override template |
 
 ---
@@ -145,20 +145,23 @@ muse-relay verify --live
 
 ## Daily Operations
 
-### 1. Orchestrator: dispatch + detached per-run watcher
+### 1. Orchestrator: standard dispatch wrapper + detached per-run watcher
+
+Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--progress`, and `--artifact` are registered immediately before the watcher starts:
 
 ```bash
-t3-dispatch-watch start \
-  --task-id "task-001" \
+t3-dispatch start \
   --project "/path/to/workspace" \
   --prompt "Implement feature..." \
   --provider "claudeAgent" \
   --origin "main" \
+  --progress "/path/to/workspace/PROGRESS.md" \
+  --artifact "/path/to/workspace/REPORT.md" \
   --revision "r1"
 ```
 
-- For follow-up prompts on an existing thread, use `t3-dispatch-watch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."`.
-- The watcher exits as soon as its run reaches a terminal status (or is superseded); no global polling daemon is created.
+- For follow-up prompts on an existing thread, use `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."`.
+- The per-run watcher exits as soon as its run reaches a terminal status (or is superseded); periodic recovery is handled by the 10-minute `local.muse-notify-relay.reconcile` LaunchAgent (`scripts/install-reconcile-launchd.sh`).
 
 ### 2. Execution lane: submit a completion / stop / failure candidate
 
