@@ -43,11 +43,17 @@ TERMINAL_STATUS_TO_CATEGORY: dict[str, str] = {
     "cancelled": "停止",
     "canceled": "停止",
     "interrupted": "停止",
-    "waiting": "停止",
-    "needs_input": "停止",
     "stopped": "停止",
 }
-NON_TERMINAL_STATUSES = frozenset({"running", "queued", "pending", "starting", "in_progress"})
+NON_TERMINAL_STATUSES = frozenset({
+    "running",
+    "queued",
+    "pending",
+    "starting",
+    "in_progress",
+    "waiting",
+    "needs_input",
+})
 VALID_CANDIDATE_STATUSES = frozenset({"completed", "stopped", "failed"})
 _ID_RE = re.compile(r"^[A-Za-z0-9:._/@%-]{1,160}$")
 _SESSION_ID_RE = re.compile(
@@ -1006,6 +1012,10 @@ class NotifyRelayController:
                 for ev in data["events"].values()
                 if ev["delivery"]["state"] in ("pending_send", "retry_waiting")
                 and ev["delivery"]["attempts"] < ev["delivery"]["maxAttempts"]
+                and (
+                    ev.get("evidenceDowngrade", False)
+                    or ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
+                )
                 and (ev["delivery"].get("nextRetryAt") is None or self.clock() >= float(ev["delivery"]["nextRetryAt"]))
             ]
 

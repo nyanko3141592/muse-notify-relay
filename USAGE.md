@@ -38,6 +38,13 @@ Understanding the exact boundaries of the current implementation prevents missed
   - **However, `PROGRESS.md` finalization and/or updating the declared `--artifact` files are required for `完了` (`completed`) verification**:
     - When T3 reports `status = completed`, the relay checks `_verify_artifacts()`: either `PROGRESS.md` must have an `mtime >= dispatchedAt - 1s`, or a candidate-submitted `--artifact` exists, or a dispatch-declared `--artifact` (`expectedArtifacts`) exists and was updated since `dispatchedAt`. If none holds, the relay automatically downgrades the event to `completed_missing_evidence` (category `停止` / stopped).
     - Calling `lane-notify submit` additionally records lane-declared `--progress` and `--artifact` paths under `candidates[run_id]` in the ledger. Even when called while the lane's own T3 run is still active (returning `deferred_still_running`), those declared paths are preserved and reused when the watcher or periodic `reconcile` verifies the finished run.
+- **T3 status classification (terminal vs. non-terminal)**:
+  - Events are created and sent **only** when `t3 thread show --json` reports a **true terminal status**:
+    - `completed` → `完了` (downgraded to `completed_missing_evidence` / `停止` if post-dispatch `PROGRESS.md` or artifact evidence is missing)
+    - `failed`, `errored` → `失敗`
+    - `cancelled`, `canceled`, `interrupted`, `stopped` → `停止`
+  - **Non-terminal statuses** (`running`, `queued`, `pending`, `starting`, `in_progress`, `waiting`, `needs_input`) return `deferred_still_running` and **never create or send an event**. Both the per-run watcher and periodic `reconcile` keep polling until a true terminal status is reached.
+  - Because `dedupKey` includes `terminalStatus` and `reconcile` treats only terminal `sent_acked` events as final, even if a legacy misclassified non-terminal (`waiting`) event already exists in the ledger for a run, it does **not** suppress a subsequent `completed` (`完了`) event and will not be retried by `reconcile`.
 - **Periodic `reconcile` LaunchAgent & watchdog constraints**:
   - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh) (also invoked by `scripts/install-launchd.sh`) installs a GUI-session LaunchAgent (`local.muse-notify-relay.reconcile`) that runs [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh) (`t3-lane-relay reconcile`) every **600 seconds (10 minutes)** and appends timestamped JSON records to `~/.muse-relay/logs/reconcile.log` (stderr: `reconcile.err.log`).
   - Why 10 minutes (`StartInterval = 600`): immediate completions are handled in seconds by the per-run detached watcher; 10 minutes bounds recovery latency for >4 h runs, crashed watchers, or brief outages within ≤10 minutes while keeping idle background overhead minimal.
@@ -94,7 +101,7 @@ lane-notify submit \
 | `outcome` | Meaning | Lane Action |
 |---|---|---|
 | `sent_acked` | Relay verified T3 + artifacts and Muse accepted the alert | End the turn (do not treat as user/orchestrator acceptance) |
-| `deferred_still_running` | Current T3 run is still active; candidate metadata was saved | Normal — do **not** retry or sleep; end the turn so the watcher / `reconcile` delivers once T3 marks the run terminal |
+| `deferred_still_running` | Current T3 run is still in a non-terminal state (`running`, `waiting`, etc.); candidate metadata was saved without emitting an event | Normal — do **not** retry or sleep; end the turn so the watcher / `reconcile` delivers once T3 marks the run terminal |
 | `duplicate_suppressed` | Same `(taskId, runId, terminalStatus, revision)` already sent | End the turn without resending |
 | `retry_waiting` / `pending_watchdog_recovery` / `send_unknown_requires_history_check` | Transient failure or ambiguous ack retained by relay | Do **not** retry-loop or use alternate channels; end the turn with `PROGRESS.md` saved |
 | `rejected` / `rejected_permanent` / `blocked_no_session_id` / CLI error | Unregistered dispatch, stale revision, mismatched provider/model, invalid input, or permanent 4xx | Append a 1-line note of the reason to `PROGRESS.md` and end the turn |
@@ -249,6 +256,7 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 | `SDK Token: unset` | Keychain token missing | Run `muse-relay token` (hidden prompt) followed by `muse-relay install` |
 | `blocked_no_session_id` / `invalid_origin_session_id` / `invalid_notify_session_id_format` | `notifyRelay.sessionId` is empty/non-UUID, or registered `originSessionId` is invalid | Pass a valid UUID to `--origin-session-id` (or run `muse-relay setup --skip-token --skip-pair --skip-verify` to fix fallback `notifyRelay.sessionId`), then `muse-relay verify --live` |
 | `rejected` (`unregistered_dispatch`) | Thread was started without `t3-dispatch-watch` / `register-dispatch` | Register via `t3-lane-relay register-dispatch`, then run `t3-lane-relay reconcile` |
+| No alert fired while T3 shows `waiting` / `running` | Expected — `waiting`, `needs_input`, `running`, etc. are non-terminal states (`deferred_still_running`) | Wait for T3 to reach a true terminal status (`completed`, `failed`, `cancelled`, etc.); the watcher or 10-minute `reconcile` will fire once terminal |
 | Delivered as `停止` (`completed_missing_evidence`) | `PROGRESS.md` was not modified after `dispatchedAt` and no existing `--artifact` was supplied | Update `PROGRESS.md` inside `workDir` and submit/re-verify |
 | `rejected_permanent` (HTTP 4xx) | Muse VM permanently rejected the request (e.g., invalid `session_id` or revoked auth) | Inspect `t3-lane-relay list-pending` and `service.err.log` for `httpStatus` and `error`; fix config/auth before re-testing with `muse-relay verify --live` |
 | `send_unknown` | Timeout waiting for Muse acknowledgement | Check Muse side-chat history manually. Only if absent, run `t3-lane-relay confirm-undelivered <eventRefId>` then `t3-lane-relay reconcile` |
@@ -286,6 +294,13 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
   - **ただし、`完了` 判定には `PROGRESS.md` の更新または指定 `--artifact` の作成・更新が必須です**：
     - T3 上で `status = completed` になっても、`_verify_artifacts()` が「`PROGRESS.md` が発注時刻（`dispatchedAt`）以降に更新されていること、またはレーン提出 `--artifact` が実在すること、または発注時指定の `--artifact`（`expectedArtifacts`）が `dispatchedAt` 以降に作成・更新されていること」を検証します。証拠が欠けている場合、リレーは自動的に **`completed_missing_evidence`（区分：`停止`）へ格下げ**します。
     - レーンが `lane-notify submit` を呼ぶと、`--progress` と `--artifact` の一覧が台帳の `candidates[run_id]` へ保存されます。レーン実行中に提出して `deferred_still_running` となった場合でも候補は保持され、後続のウォッチャーまたは定期 `reconcile` が終了検知時に引き継いで照合に使います。
+- **T3 状態の分類ルール（終端状態 vs 非終端状態）**：
+  - イベントの作成・送信を行うのは、`t3 thread show --json` が **真の終端状態** を返したときだけです：
+    - `completed` → `完了`（発注時刻以降の `PROGRESS.md` または成果物証拠がない場合は `completed_missing_evidence` として `停止` に格下げ）
+    - `failed` / `errored` → `失敗`
+    - `cancelled` / `canceled` / `interrupted` / `stopped` → `停止`
+  - **非終端状態**（`running` / `queued` / `pending` / `starting` / `in_progress` / `waiting` / `needs_input`）では `deferred_still_running` を返し、**イベントを作成せず送信もしません**。単発ウォッチャーおよび定期 `reconcile` は真の終端状態に達するまで継続待機します。
+  - `dedupKey` には `terminalStatus` が含まれており、`reconcile` も終端状態の `sent_acked` のみを完了済みとみなすため、過去に誤判定で送られた非終端（`waiting`）イベントが台帳に残っているランであっても、後続の真の `completed`（`完了`）イベントを潰さず改めて発火できます（また、未送信の旧 `waiting` イベントを `reconcile` が再送することもありません）。
 - **定期 `reconcile` LaunchAgent と Watchdog まわりの制約**：
   - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh)（`scripts/install-launchd.sh` からも自動呼出し）により、常駐リレーと同じ GUI セッション（`gui/<uid>`）で動作する LaunchAgent `local.muse-notify-relay.reconcile` が導入されます。**600 秒（10 分）間隔**で [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh)（`t3-lane-relay reconcile`）を実行し、タイムスタンプ付き JSON ログを `~/.muse-relay/logs/reconcile.log`（標準エラー：`reconcile.err.log`）へ出力します。
   - **10 分間隔（`StartInterval = 600`）の選定理由**：通常の即時完了は単発ウォッチャーが数秒〜15 秒間隔で検知するため、定期 `reconcile` の役割は 4 時間超の長時間ラン・ウォッチャー異常終了・一時通信断からの安全な回収に限定されます。10 分間隔であれば取りこぼし時の遅延を最大 10 分以内に抑えつつ、待機時の負荷もごく軽量（1 日 144 回の軽量 JSON 確認のみ）に保てます。
@@ -342,7 +357,7 @@ lane-notify submit \
 | `outcome` | 意味 | レーンの次の動作 |
 |---|---|---|
 | `sent_acked` | 中継が T3・成果物を独立照合し Muse が受理済み | そのままターンを終了する（検収合格とはみなさない） |
-| `deferred_still_running` | 現ランが T3 上で実行中のため候補メタデータを保留保存 | 正常。再試行・待機せずそのまま終了する（終了確定後にウォッチャーまたは `reconcile` が確定通知する） |
+| `deferred_still_running` | 現ランが T3 上で非終端状態（`running` / `waiting` 等）のためイベントは発火せず候補メタデータのみ保留保存 | 正常。再試行・待機せずそのまま終了する（真の終端確定後にウォッチャーまたは `reconcile` が確定通知する） |
 | `duplicate_suppressed` | 同一 `(taskId, runId, terminalStatus, revision)` で既報 | 再送せずそのまま終了する |
 | `retry_waiting` / `pending_watchdog_recovery` / `send_unknown_requires_history_check` | 一時障害または応答不明のため中継側で保留 | 再送ループや別経路送信を試みず、`PROGRESS.md` 確定済みのまま終了する |
 | `rejected` / `rejected_permanent` / `blocked_no_session_id` / コマンド失敗 | 未登録の発注・旧版・担当不一致・入力不正・恒久 4xx | 理由を `PROGRESS.md` に 1 行追記して終了する |
@@ -497,6 +512,7 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 | `SDK Token: unset` | Keychain にトークン未登録 | `muse-relay token`（非表示入力）のあと `muse-relay install` を実行 |
 | `blocked_no_session_id` / `invalid_origin_session_id` / `invalid_notify_session_id_format` | 固定 `notifyRelay.sessionId` が空・非 UUID、または登録済み `originSessionId` が不正 | `--origin-session-id` へ正しい UUID を指定（または `muse-relay setup --skip-token --skip-pair --skip-verify` で固定 UUID を再設定）し、`muse-relay verify --live` で確認 |
 | `rejected`（`unregistered_dispatch`） | `t3-dispatch-watch` / `register-dispatch` を通さずに起動されたスレッド | `t3-lane-relay register-dispatch` で台帳へ登録してから `t3-lane-relay reconcile` を実行 |
+| T3 が `waiting` / `running` の間に通知が届かない | 正常仕様（`waiting` / `needs_input` / `running` 等の非終端状態では `deferred_still_running` としてイベントを作らない） | スレッドが真の終端状態（`completed` / `failed` / `cancelled` 等）に達するのを待つ（到達後にウォッチャーまたは 10 分間隔 `reconcile` が発火） |
 | `完了` ではなく `停止`（`completed_missing_evidence`）で届く | `PROGRESS.md` が発注時刻以降に未更新、かつ実在する `--artifact` 申告なし | 作業フォルダ内の `PROGRESS.md` を更新して保存し、再提出または再照合する |
 | `rejected_permanent`（HTTP 4xx） | Muse VM による恒久拒否（`session_id` 不正・トークン失効等） | `t3-lane-relay list-pending` と `service.err.log` で `httpStatus` と `error` を確認し、設定／トークン修正後に `muse-relay verify --live` で再確認 |
 | `send_unknown` | Muse 応答タイムアウトによる受理不明 | Muse 側サイドチャット履歴を目視確認し、未着と確定できた場合のみ `t3-lane-relay confirm-undelivered <eventRefId>` → `t3-lane-relay reconcile` |

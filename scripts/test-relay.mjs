@@ -746,6 +746,131 @@ async def run_async_tests():
             assert shown_exp["event"]["dispatchSnapshot"]["originChannel"] == "side-chat:origin-alpha"
             assert any(p.endswith("/etc/passwd") for p in shown_exp["event"]["artifactVerification"]["rejectedOutsideWorkDir"])
 
+            # Non-terminal waiting/needs_input must NOT emit events; waiting -> completed produces ONLY 1 完了 event
+            wait_run_id = "run:thread:mcp%3Athread-001:ordinal:9"
+            t3_state["latestRunId"] = wait_run_id
+            t3_state["status"] = "waiting"
+            assert ctrl.register_dispatch(
+                task_id="task-waiting-to-completed",
+                thread_id="mcp:thread-001",
+                run_id=wait_run_id,
+                assigned_provider="provider-a",
+                assigned_model="model-a",
+                work_dir=str(work_dir),
+                progress_path=str(progress_file),
+                revision="r1",
+            )["ok"] is True
+            delivered_before_wait = len(delivered_payloads)
+
+            res_waiting = ctrl.verify_and_relay(task_id="task-waiting-to-completed", thread_id="mcp:thread-001", run_id=wait_run_id)
+            assert res_waiting["ok"] is True and res_waiting["outcome"] == "deferred_still_running" and res_waiting["t3Status"] == "waiting"
+            t3_state["status"] = "needs_input"
+            res_needs_input = ctrl.verify_and_relay(task_id="task-waiting-to-completed", thread_id="mcp:thread-001", run_id=wait_run_id)
+            assert res_needs_input["ok"] is True and res_needs_input["outcome"] == "deferred_still_running" and res_needs_input["t3Status"] == "needs_input"
+            assert len(delivered_payloads) == delivered_before_wait
+            ledger_during_wait = json.loads(ledger_file.read_text(encoding="utf-8"))
+            wait_events_before = [ev for ev in ledger_during_wait["events"].values() if ev["dispatchSnapshot"]["runId"] == wait_run_id]
+            assert len(wait_events_before) == 0, f"expected 0 events while waiting, got {wait_events_before}"
+
+            progress_file.write_text("# Progress\\nCompleted after waiting.\\n", encoding="utf-8")
+            wait_seq = iter(["waiting", "running", "waiting", "completed"])
+            t3_state["status"] = "running"
+
+            def advance_wait_seq(_sec):
+                t3_state["status"] = next(wait_seq)
+
+            wait_watch_res = watch_single_run(
+                task_id="task-waiting-to-completed",
+                thread_id="mcp:thread-001",
+                run_id=wait_run_id,
+                max_sec=60,
+                ctrl=ctrl,
+                sleep_fn=advance_wait_seq,
+            )
+            assert wait_watch_res["ok"] is True and wait_watch_res["outcome"] == "sent_acked" and wait_watch_res["category"] == "完了"
+            assert len(delivered_payloads) == delivered_before_wait + 1
+            assert delivered_payloads[-1]["category"] == "完了"
+            ledger_after_wait = json.loads(ledger_file.read_text(encoding="utf-8"))
+            wait_events_after = [ev for ev in ledger_after_wait["events"].values() if ev["dispatchSnapshot"]["runId"] == wait_run_id]
+            assert len(wait_events_after) == 1
+            assert wait_events_after[0]["category"] == "完了"
+            assert wait_events_after[0]["dedupTuple"]["terminalStatus"] == "completed"
+
+            # Legacy misclassified waiting (停止/sent_acked) event in ledger must NOT suppress subsequent completed (完了)
+            legacy_run_id = "run:thread:mcp%3Athread-001:ordinal:10"
+            t3_state["latestRunId"] = legacy_run_id
+            t3_state["status"] = "waiting"
+            assert ctrl.register_dispatch(
+                task_id="task-legacy-waiting",
+                thread_id="mcp:thread-001",
+                run_id=legacy_run_id,
+                assigned_provider="provider-a",
+                assigned_model="model-a",
+                work_dir=str(work_dir),
+                progress_path=str(progress_file),
+                revision="r1",
+            )["ok"] is True
+            # Inject a legacy sent_acked waiting event + a legacy retry_waiting waiting event into the ledger
+            raw_l = json.loads(ledger_file.read_text(encoding="utf-8"))
+            legacy_dk = "dk-legacy-waiting-sent01"
+            legacy_ref = "evt-20261228174726-legacy000001"
+            raw_l["events"][legacy_dk] = {
+                "eventRefId": legacy_ref,
+                "dedupKey": legacy_dk,
+                "dedupTuple": {"taskId": "task-legacy-waiting", "runId": legacy_run_id, "terminalStatus": "waiting", "revision": "r1"},
+                "category": "停止",
+                "evidenceDowngrade": False,
+                "laneClaimMismatch": False,
+                "claimedStatus": None,
+                "candidateSource": "dispatch_watcher",
+                "createdAt": "2026-12-28T17:47:26Z",
+                "t3Verification": {"threadId": "mcp:thread-001", "latestRunId": legacy_run_id, "status": "waiting"},
+                "artifactVerification": {"evidenceOk": True},
+                "dispatchSnapshot": dict(raw_l["dispatches"][legacy_run_id]),
+                "delivery": {"state": "sent_acked", "attempts": 1, "maxAttempts": 3, "nextRetryAt": None, "lastError": None, "lastHttpStatus": 200, "sentAt": "2026-12-28T17:47:27Z", "sessionId": test_sid, "routing": "fallback_session", "museMessageId": "legacy-msg-1"},
+                "inspection": {"inspected": False, "inspectedAt": None, "inspectorNote": None},
+            }
+            raw_l["eventByRef"][legacy_ref] = legacy_dk
+            stale_wait_dk = "dk-legacy-waiting-retry1"
+            stale_wait_ref = "evt-20261228174726-legacy000002"
+            raw_l["events"][stale_wait_dk] = {
+                "eventRefId": stale_wait_ref,
+                "dedupKey": stale_wait_dk,
+                "dedupTuple": {"taskId": "task-legacy-waiting", "runId": legacy_run_id, "terminalStatus": "waiting", "revision": "r1"},
+                "category": "停止",
+                "evidenceDowngrade": False,
+                "laneClaimMismatch": False,
+                "claimedStatus": None,
+                "candidateSource": "dispatch_watcher",
+                "createdAt": "2026-12-28T17:47:26Z",
+                "t3Verification": {"threadId": "mcp:thread-001", "latestRunId": legacy_run_id, "status": "waiting"},
+                "artifactVerification": {"evidenceOk": True},
+                "dispatchSnapshot": dict(raw_l["dispatches"][legacy_run_id]),
+                "delivery": {"state": "retry_waiting", "attempts": 1, "maxAttempts": 3, "nextRetryAt": 0, "lastError": "transient", "lastHttpStatus": None, "sentAt": None, "sessionId": None, "routing": None, "museMessageId": None},
+                "inspection": {"inspected": False, "inspectedAt": None, "inspectorNote": None},
+            }
+            raw_l["eventByRef"][stale_wait_ref] = stale_wait_dk
+            ledger_file.write_text(json.dumps(raw_l), encoding="utf-8")
+            os.chmod(ledger_file, 0o600)
+
+            rec_legacy_dry = ctrl.reconcile_once(dry_run=True)
+            assert legacy_run_id in {d["runId"] for d in rec_legacy_dry["checkedDispatches"]}, "legacy waiting event must not exclude run from reconcile"
+            assert stale_wait_ref not in {e["eventRefId"] for e in rec_legacy_dry["retriedEvents"]}, "stale waiting event must not be retried by reconcile"
+
+            # When the run truly completes later, reconcile fires the new 完了 event
+            t3_state["status"] = "completed"
+            progress_file.write_text("# Progress\\nTruly completed after legacy waiting.\\n", encoding="utf-8")
+            delivered_before_legacy_done = len(delivered_payloads)
+            rec_legacy_run = ctrl.reconcile_once(dry_run=False)
+            assert rec_legacy_run["ok"] is True
+            legacy_check = [d for d in rec_legacy_run["checkedDispatches"] if d["runId"] == legacy_run_id]
+            assert len(legacy_check) == 1 and legacy_check[0]["outcome"] == "sent_acked"
+            assert len(delivered_payloads) == delivered_before_legacy_done + 1
+            assert delivered_payloads[-1]["category"] == "完了"
+            # After 完了 is sent_acked, reconcile excludes the run
+            rec_legacy_after = ctrl.reconcile_once(dry_run=True)
+            assert legacy_run_id not in {d["runId"] for d in rec_legacy_after["checkedDispatches"]}
+
             print(json.dumps({
                 "ok": True,
                 "healthOnlyExecutorVerified": True,

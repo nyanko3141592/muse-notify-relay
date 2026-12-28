@@ -21,8 +21,8 @@ T3 Code などのコーディングエージェント実行レーン（Codex / C
 </p>
 
 - **clone してすぐ使える同梱構成**：レーン用スキル（`skills/lane-completion-notify`）、発注・待機ラッパー、macOS Keychain ヘルパー、CoreBluetooth ペアリング補助、LaunchAgent 導入スクリプト、設定・環境変数サンプルをすべて同梱しています。利用者が別途用意するのは **Muse Gadget SDK トークンの発行** と **初回 BLE ペアリング** だけです。
-- **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物の照合を通過したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` の定型文で固定サイドチャットへ送信します。
-- **BLE は初回登録のみ、通常は WSS で Muse VM へ直結**：初回ペアリングが終わると BLE 待受は終了し、以降は Mac 上の常駐サービスがインターネット経由（WSS 上の Noise 接続）で Muse VM へ直接接続します。ペアリングに使った端末を Mac の近くに置き続ける必要はなく、Mac が稼働・オンラインであれば外出先でも Muse VM 側へ届く設計です（※実機での外出到達・プッシュ検証は未実施。詳細は「[検証状況・未検証事項](#検証状況未検証事項)」を参照）。
+- **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物を独立照合し、**T3 スレッドの真の終端状態**（`completed` / `failed` / `errored` / `cancelled` / `interrupted` / `stopped`。`running`・`waiting` 等の非終端状態では発火せず保留）に達したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` の 1 行定型文で**発注時に台帳登録した発注元サイドチャット（`originSessionId`）へ直接配達**します（未登録時は設定済みの固定 UUID サイドチャットへフォールバック）。
+- **BLE は初回登録のみ、通常は WSS で Muse VM へ直結**：初回ペアリング（`MG-mac`／`macOS-Network`）が終わると BLE 待受は終了し、以降は Mac 上の常駐サービスがインターネット経由（WSS 上の Noise 接続）で Muse VM へ直接接続します。実機での初回 BLE ペアリング・外向き WSS 接続・直接配達／フォールバック配達は実証済みです（※外出先携帯回線・画面ロック中のプッシュ通知および長時間放置後の再接続は「[検証状況・未検証事項](#検証状況未検証事項)」を参照）。
 
 ---
 
@@ -144,9 +144,11 @@ muse-relay verify --live
 
 ## 日常の使い方
 
-### 1. オーケストレーター側：標準発注ラッパー＋単発ウォッチャー起動
+> 運用全体の詳細（カバレッジ制約・状態分類ルール・発注元サイドチャット直接配達・トラブル対応）は **[`USAGE.md`](./USAGE.md)** を参照してください。
 
-発注時は生の `t3 thread start` を使わず、[`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・任意の `--origin-session-id`（発注元サイドチャットへの直接配達先 UUID）・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
+### 1. オーケストレーター側：標準発注ラッパー（必須）＋単発ウォッチャー起動
+
+**すべての通知は台帳登録が前提**です。生の `t3 thread start|send` で未登録のまま起動したスレッドは `reconcile` の巡回対象外となり、`lane-notify submit` でも拒否されます。発注時は必ず [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・`--origin-session-id`（発注元サイドチャットへの直接配達先 UUID。未登録時は固定 UUID セッションへフォールバック）・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
 
 ```bash
 t3-dispatch start \
@@ -161,7 +163,7 @@ t3-dispatch start \
 ```
 
 - 既存スレッドへの追加発注は `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."` を使用します。
-- 単発ウォッチャーは対象ランの終了（または新版への置き換え）と同時に終了し、取りこぼしや 4 時間超のランは 10 分間隔の定期 `reconcile` LaunchAgent（`local.muse-notify-relay.reconcile`、`scripts/install-reconcile-launchd.sh`）が回収します。
+- 単発ウォッチャーは `running`・`waiting` 等の非終端状態をそのまま継続待機し、対象ランが真の終端状態（`completed` / `failed` / `cancelled` 等）に達した時点（または新版へ置き換えられた時点）で終了します。取りこぼしや 4 時間超のランは **10 分間隔の定期 `reconcile` LaunchAgent**（`local.muse-notify-relay.reconcile`、`scripts/install-reconcile-launchd.sh`）が回収します。
 
 ### 2. 実行レーン側：完了・停止・失敗の候補提出
 
@@ -180,7 +182,7 @@ lane-notify submit \
 
 ### 3. 受信側（Muse アシスタント）：検証済み証跡の照会と検収
 
-固定サイドチャットに `[MUSE-RELAY-EVENT] ref=evt-... status=完了` が届いたら、参照 ID で証跡を確認し検収を記録します。
+発注元サイドチャット（`originSessionId` 未登録時は固定フォールバックセッション）に `[MUSE-RELAY-EVENT] ref=evt-... status=完了` が届いたら、参照 ID で証跡を確認し検収を記録します。
 
 ```bash
 t3-lane-relay show evt-20261225...
@@ -255,19 +257,21 @@ t3-lane-relay reconcile --dry-run
 ### 実機で検証済み（2026-12-29）
 - macOS（`ble=MG-mac`）と iPhone 版 Muse アプリ間の初回 BLE ペアリング完了（Wi-Fi 画面は `macOS-Network` を選択し、ダミーパスワードで通過）
 - ペアリング完了後の常駐 LaunchAgent による Muse VM への外向き WSS/Noise 接続確認（`muse-relay status` で `Paired: yes` / `State: connected` / SDK トークン `keychain_fd` 読込を確認、`muse-relay verify --live` の `live_connection` は OK）
-- `muse-relay verify --live` による専用 UUID サイドチャットへの定型通知（`[MUSE-RELAY-EVENT] ref=evt-... status=完了`）の配達完了（`live_relay_delivery`: `outcome=sent_acked`、HTTP 200・受理 `messageId` 返却、`dupSuppressed=true`、`showOk=true`、`reconcileOk=true`）
+- 定型通知（`[MUSE-RELAY-EVENT] ref=evt-... status=完了`）の実機配達完了（2 経路とも HTTP 200・受理 `messageId` を確認）：
+  - 固定フォールバック UUID セッション宛て（`muse-relay verify --live`、`routing=fallback_session`、`outcome=sent_acked`、`dupSuppressed=true`、`showOk=true`、`reconcileOk=true`）
+  - 発注元サイドチャットへの直接配達（台帳登録 `--origin-session-id`、`routing=origin_session`、`t3-lane-relay show` / `mark-inspected` 確認済み）
+- 標準発注ラッパー（`scripts/t3-dispatch.sh`／`~/.local/bin/t3-dispatch`）と 10 分間隔の定期 `reconcile` LaunchAgent（`local.muse-notify-relay.reconcile`）の稼働確認
 
 ### 自動テスト・前段チェックで検証済み
 - 署名済み `MuseRelayKeychainHelper.app` の Keychain 自己専用 ACL、読戻し検証、旧平文の安全移行、再ビルド時の ACL 維持、任意 env 上書き、`0644` env ファイル拒否
 - 実 OS プロセスでの `exec-service` 起動（`--sdk-token-fd` 受け渡し、`ps`・ログ・ステータスへのトークン非漏出）
-- `HealthOnlyExecutor` による `system.run` / `file.read` / `file.write` 遮断と、`notify-relay.sock` の任意本文・宛先上書き拒否、`sessionId` UUID 検証および fail-closed 挙動
-- `t3 thread show --json` とローカル成果物の独立照合、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、恒久 4xx の即時 `rejected_permanent` 化、一時障害の回数上限付き再送、`reconcile --dry-run`
+- `HealthOnlyExecutor` による `system.run` / `file.read` / `file.write` 遮断と、`notify-relay.sock` の任意本文・`session_id`／`originSessionId` 上書き拒否、台帳ベース `originSessionId` 直接配達＋フォールバック、UUID 検証および fail-closed 挙動
+- `t3 thread show --json` とローカル成果物の独立照合、`running` / `waiting` / `needs_input` 等の非終端状態の保留（`waiting` → `completed` で完了イベント 1 件のみ発火し、既存の誤判定 `waiting` イベントがあっても後続の `completed` を潰さないこと）、虚偽完了の上書き、証拠欠如の格下げ、重複排除、`send_unknown` 非自動再送、恒久 4xx の即時 `rejected_permanent` 化、一時障害の回数上限付き再送、`scripts/t3-dispatch.sh` ラッパー、`reconcile --dry-run`
 - 隔離新規ホーム環境での `install.sh` / `setup --dry-run`、模擬ペアリング完了からの `--wait-for-pairing` → `--live` 自動検証、および `audit:dist` 配布監査
 
 ### 未検証（残る手順 4 の実機検証項目）
-- 専用サイドチャット側での Muse アシスタント自動起動、および元の依頼先チャットへの報告到達
 - ペアリング端末を自宅に置いたまま／スリープ・電源オフにした状態での外出先（携帯回線・Bluetooth オフ・画面ロック中）の受信・プッシュ通知到達・端末間同期
-- 長時間放置後やネットワーク断復帰後の自動再接続挙動（なお現行仕様では、接続復帰を契機に未送信分を一括即時再送する処理はなく、単発ウォッチャーの再試行または定期 `reconcile` による回収となります）
+- 長時間放置後やネットワーク断復帰後の自動再接続挙動（なお現行仕様では、接続復帰を契機に未送信分を一括即時再送する処理はなく、単発ウォッチャーの再試行または 10 分間隔の定期 `reconcile` による回収となります）
 - iPad 版 Muse アプリでの初回登録 UI・Developer mode 対応・再起動後の許可保持
 
 ---

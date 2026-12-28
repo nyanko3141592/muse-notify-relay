@@ -22,8 +22,8 @@ However, there is **no built-in return notification path** when a lane finishes,
 `muse-notify-relay` fills that missing return direction safely:
 
 - **Clone-and-run bundled package**: Includes the lane skill (`skills/lane-completion-notify`), dispatch/watch wrapper, signed macOS Keychain helper, CoreBluetooth pairing shim, LaunchAgent scripts, and config/env samples. All you supply are your **Muse Gadget SDK token** and a **one-time BLE pairing**.
-- **Independent verification & fixed-template alerts only**: Execution lanes never receive SDK tokens or free-form messaging access. Every completion candidate is independently verified via public `t3 thread show --json` plus local `PROGRESS.md` / artifact checks before a fixed template (`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>`) is sent to a dedicated side chat.
-- **BLE is for one-time pairing only; normal delivery uses WSS to the Muse VM**: Once paired, BLE advertising stops and the macOS LaunchAgent connects directly to the Muse VM over outbound WSS/Noise. You do not need to keep your phone/tablet next to the Mac — notifications are designed to reach the Muse VM even while you are away from home *(note: live hardware away-from-home and push delivery tests are not yet completed; see [Verification Status](#verification-status))*.
+- **Independent verification & fixed-template alerts only**: Execution lanes never receive SDK tokens or free-form messaging access. Every completion candidate is independently verified via public `t3 thread show --json` plus local `PROGRESS.md` / artifact checks; events are emitted **only on true terminal T3 states** (`completed`, `failed`, `errored`, `cancelled`/`interrupted`/`stopped` — non-terminal states such as `running` and `waiting` are deferred without sending), and delivered as a fixed 1-line template (`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>`) directly to the ledger-registered originating side chat (`originSessionId`), falling back to the configured fixed UUID side chat when unset.
+- **BLE is for one-time pairing only; normal delivery uses WSS to the Muse VM**: Once paired (`MG-mac` / `macOS-Network`), BLE advertising stops and the macOS LaunchAgent connects directly to the Muse VM over outbound WSS/Noise. Live BLE pairing, outbound WSS connection, and both direct `originSessionId` and fallback fixed-session deliveries are verified on hardware *(away-from-home cellular/locked-phone push and long-idle reconnect remain in [Verification Status](#verification-status))*.
 
 ---
 
@@ -145,9 +145,11 @@ muse-relay verify --live
 
 ## Daily Operations
 
-### 1. Orchestrator: standard dispatch wrapper + detached per-run watcher
+> For the full operational reference (coverage constraints, status classification, direct `originSessionId` routing, and troubleshooting), see **[`USAGE.md`](./USAGE.md)**.
 
-Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, optional `--origin-session-id` (direct delivery to the originating side chat), `--progress`, and `--artifact` are registered immediately before the watcher starts:
+### 1. Orchestrator: standard dispatch wrapper (required) + detached per-run watcher
+
+**Ledger registration is a strict prerequisite for all notifications** — threads launched via raw `t3 thread start|send` without registration are ignored by `reconcile` and rejected by `lane-notify submit`. Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--origin-session-id` (direct delivery to the originating side chat; falls back to the configured fixed UUID side chat when unset), `--progress`, and `--artifact` are registered immediately before the watcher starts:
 
 ```bash
 t3-dispatch start \
@@ -162,7 +164,7 @@ t3-dispatch start \
 ```
 
 - For follow-up prompts on an existing thread, use `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."`.
-- The per-run watcher exits as soon as its run reaches a terminal status (or is superseded); periodic recovery is handled by the 10-minute `local.muse-notify-relay.reconcile` LaunchAgent (`scripts/install-reconcile-launchd.sh`).
+- The per-run watcher stays alive through non-terminal states (`running`, `waiting`, etc.) and exits as soon as its run reaches a true terminal status (`completed`, `failed`, `cancelled`, etc.) or is superseded. Periodic recovery runs every **10 minutes** via the `local.muse-notify-relay.reconcile` LaunchAgent (`scripts/install-reconcile-launchd.sh`).
 
 ### 2. Execution lane: submit a completion / stop / failure candidate
 
@@ -181,7 +183,7 @@ lane-notify submit \
 
 ### 3. Receiver (Muse assistant): inspect verified evidence & record inspection
 
-When `[MUSE-RELAY-EVENT] ref=evt-... status=完了` arrives in the dedicated side chat, inspect the verified evidence and mark it reviewed:
+When `[MUSE-RELAY-EVENT] ref=evt-... status=完了` arrives in the originating side chat (or the fixed fallback side chat if `originSessionId` was unset), inspect the verified evidence and mark it reviewed:
 
 ```bash
 t3-lane-relay show evt-20261225...
@@ -256,19 +258,21 @@ To avoid overstating readiness, live hardware results, automated coverage, and r
 ### Verified on live hardware (2026-12-29)
 - End-to-end initial BLE pairing on macOS (`ble=MG-mac`) with the iPhone Muse app, passing the Wi-Fi step via `macOS-Network` (dummy password accepted without validation)
 - Post-pairing LaunchAgent connection to the live Muse VM over outbound WSS/Noise (`muse-relay status`: `Paired: yes`, `State: connected`, SDK token loaded via `keychain_fd`) and `muse-relay verify --live` passing `live_connection`
-- Live end-to-end delivery of a fixed-template alert (`[MUSE-RELAY-EVENT] ref=evt-... status=完了`) into a dedicated UUID side chat via `muse-relay verify --live` (`live_relay_delivery`: `outcome=sent_acked`, HTTP 200 with acknowledged `messageId`, `dupSuppressed=true`, `showOk=true`, `reconcileOk=true`)
+- Live end-to-end delivery of fixed-template alerts (`[MUSE-RELAY-EVENT] ref=evt-... status=完了`) via **both** routes:
+  - Fallback fixed UUID side chat via `muse-relay verify --live` (`routing=fallback_session`, `outcome=sent_acked`, HTTP 200 with acknowledged `messageId`, `dupSuppressed=true`, `showOk=true`, `reconcileOk=true`)
+  - Direct originating side-chat delivery via ledger-registered `--origin-session-id` (`routing=origin_session`, HTTP 200 with acknowledged `messageId`, `t3-lane-relay show` / `mark-inspected` verified)
+- Standard dispatch wrapper (`scripts/t3-dispatch.sh` / `~/.local/bin/t3-dispatch`) and 10-minute periodic `reconcile` LaunchAgent (`local.muse-notify-relay.reconcile`) active in live operation
 
 ### Verified via automated tests & preflight checks
 - Signed `MuseRelayKeychainHelper.app` Keychain self-only ACL, read-back verification, safe legacy plaintext migration, ACL preservation across rebuild checks, optional env overrides, and `0644` env file rejection
 - Real OS process launch via `exec-service` (`--sdk-token-fd` delivery, zero leakage in `ps`, logs, or status responses)
-- `HealthOnlyExecutor` blocking of `system.run` / `file.read` / `file.write`, plus `notify-relay.sock` rejection of arbitrary text / destination overrides, UUID validation of `sessionId`, and fail-closed behavior
-- Independent `t3 thread show --json` + local artifact verification, false-completion override, missing-evidence downgrade, deduplication, non-resend on `send_unknown`, immediate `rejected_permanent` handling for permanent 4xx errors, bounded retries for transient errors, and `reconcile --dry-run`
+- `HealthOnlyExecutor` blocking of `system.run` / `file.read` / `file.write`, plus `notify-relay.sock` rejection of arbitrary text / `session_id` / `originSessionId` overrides, trusted ledger `originSessionId` routing + fallback, UUID validation, and fail-closed behavior
+- Independent `t3 thread show --json` + local artifact verification, non-terminal deferral for `running` / `waiting` / `needs_input` (emitting only the final `完了` event when `waiting` → `completed`, and ensuring legacy `waiting` events do not suppress subsequent `completed` events), false-completion override, missing-evidence downgrade, deduplication, non-resend on `send_unknown`, immediate `rejected_permanent` handling for permanent 4xx errors, bounded retries for transient errors, `scripts/t3-dispatch.sh` wrapper, and `reconcile --dry-run`
 - Fresh isolated-HOME install & `setup --dry-run`, simulated `--wait-for-pairing` → `--live` auto-verification, and `audit:dist` distribution safety checks
 
 ### Not Yet Verified (remaining Step 4 live checks)
-- Automatic wake-up of the Muse assistant in the dedicated side chat and reporting back to the original requester chat
-- Away-from-home delivery (cellular network, Bluetooth off, locked phone) while the pairing device is left at home, sleeping, or powered off, as well as cross-device sync and push notifications
-- Long-idle reconnection and network-drop recovery behavior *(note: the current implementation does not auto-flush all pending events immediately upon reconnect; pending events are recovered on the next watcher retry or periodic `reconcile`)*
+- Away-from-home delivery (cellular network, Bluetooth off, locked phone) while the pairing device is left at home, sleeping, or powered off, as well as cross-device sync and mobile push notifications
+- Long-idle reconnection and network-drop recovery behavior *(note: the current implementation does not auto-flush all pending events immediately upon reconnect; pending events are recovered on the next watcher retry or periodic 10-minute `reconcile`)*
 - iPad Muse app pairing UI, Developer mode availability, and permission persistence across restarts
 
 ---
