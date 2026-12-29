@@ -54,6 +54,8 @@ cat > "$PLIST_PATH" <<EOF
     <string>${PATH_ENV}</string>
     <key>HOME</key>
     <string>${HOME}</string>
+    <key>MUSE_RELAY_LAUNCHD_LABEL</key>
+    <string>${MUSE_RELAY_LAUNCHD_LABEL:-local.muse-notify-relay}</string>
     <key>MUSE_RELAY_SOCKET</key>
     <string>${SOCKET_PATH}</string>
     <key>MUSE_RELAY_LEDGER</key>

@@ -169,6 +169,7 @@ The service rejects unknown or mismatched ledger references (`unverified_ledger_
 
 - For follow-up prompts on an existing thread, use `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --origin-session-id "<uuid>" --prompt "..."`.
 - The per-run watcher stays alive through non-terminal states (`running`, `waiting`, etc.) and exits as soon as its run reaches a true terminal status (`completed`, `failed`, `cancelled`, etc.) or is superseded. Periodic recovery runs every **10 minutes** via the `local.muse-notify-relay.reconcile` LaunchAgent (`scripts/install-reconcile-launchd.sh`).
+- The periodic job runs `t3-lane-relay reconcile --ensure-service`. `KeepAlive=true` restarts a loaded service after exit. The sweep checks the GUI job and socket `status` before delivery. It uses `bootstrap` for an unloaded job and `kickstart -k` for a persistently unresponsive socket. Check `serviceHealth.state` in `~/.muse-relay/logs/reconcile.log` and `serviceRecoveries` in the ledger (last 100 recoveries or failures).
 
 ### 2. Execution lane: submit a completion / stop / failure candidate
 

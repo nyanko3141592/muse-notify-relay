@@ -945,6 +945,7 @@ async def run_async_tests():
 asyncio.run(run_async_tests())
 `;
 
+  runOrThrow(PY, [path.join(PROJECT_ROOT, "scripts", "test-recovery.py")]);
   const res = runOrThrow(PY, ["-c", pyTestScript]);
   return JSON.parse(res.stdout.trim());
 }

@@ -99,10 +99,7 @@ ${ENV_FILE_XML}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
+  <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>StandardOutPath</key>
@@ -116,13 +113,17 @@ EOF
 UID_NUM="$(id -u)"
 if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
   launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # SIGTERM shutdown can outlast the old two-second reload window.
+  for _ in {1..150}; do
     launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1 || break
     sleep 0.2
   done
+  if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+    echo "Timed out waiting for ${LABEL} removal" >&2
+    exit 1
+  fi
 fi
 launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
-launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
 
 echo "Installed and started LaunchAgent: ${LABEL}"
 echo "Plist: ${PLIST_PATH}"

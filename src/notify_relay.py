@@ -438,6 +438,67 @@ def _verify_artifacts(
     }
 
 
+def launchctl(*args: str) -> int:
+    # Never log launchctl print output (includes the service environment).
+    try:
+        return subprocess.run(
+            ["/bin/launchctl", *args], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=15, check=False,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return 124
+    except OSError:
+        return 127
+
+
+def ensure_service(path: Path, rpc: Callable, *, control=launchctl, sleep=time.sleep) -> dict:
+    label = os.environ.get("MUSE_RELAY_LAUNCHD_LABEL") or "local.muse-notify-relay"
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{label}"
+    plist = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+
+    def responsive() -> bool:
+        try:
+            reply = rpc(path, {"op": "status"}, 2.0)
+            return (isinstance(reply, dict) and reply.get("ok") is True
+                    and isinstance(reply.get("status"), dict))
+        except (ValueError, OSError):
+            return False
+
+    def ready(attempts: int) -> bool:
+        for i in range(attempts):
+            if i:
+                sleep(1)
+            if responsive():
+                return True
+        return False
+
+    loaded = control("print", target)
+    if loaded == 0 and ready(3):
+        return {"state": "healthy"}
+
+    result = {"at": utc_now_iso(), "state": "failed", "target": target, "actions": []}
+    if loaded not in (0, 113):
+        return dict(result, reason="launchctl_print_failed", exitCode=loaded)
+    result["reason"] = "unloaded" if loaded else "socket_unresponsive"
+    if loaded:
+        result["actions"].append("bootstrap")
+        rc = control("bootstrap", domain, str(plist))
+        # A concurrent login or install may have loaded the job first.
+        if rc and control("print", target):
+            return dict(result, exitCode=rc)
+        if ready(8) and control("print", target) == 0:
+            return dict(result, state="recovered")
+
+    result["actions"].append("kickstart")
+    rc = control("kickstart", "-k", target)
+    if ready(12) and control("print", target) == 0:
+        result["state"] = "recovered"
+    else:
+        result.update(exitCode=rc, error="service_not_ready")
+    return result
+
+
 class NotifyRelayController:
     """Orchestrates dispatch registration, independent T3 verification, dedup, and relay delivery."""
 
@@ -1037,7 +1098,22 @@ class NotifyRelayController:
             self.ledger.save(data)
             return {"ok": True, "eventRefId": event_ref_id, "delivery": ev["delivery"]}
 
-    def reconcile_once(self, *, dry_run: bool = False) -> dict[str, Any]:
+    def reconcile_once(self, *, dry_run: bool = False, check_service: bool = False) -> dict[str, Any]:
+        health = {}
+        if check_service and not dry_run:
+            # Do not hold the delivery ledger lock across launchd or socket I/O.
+            report = ensure_service(self.notify_socket_path, self.socket_rpc)
+            health["serviceHealth"] = report
+            if report["state"] != "healthy":
+                with self.ledger.locked():
+                    data = self.ledger.load()
+                    data["serviceRecoveries"] = (data.get("serviceRecoveries", []) + [report])[-100:]
+                    self.ledger.save(data)
+                if report["state"] == "failed":
+                    # Preserve retry budgets until a sweep has a working socket.
+                    return {"ok": False, "dryRun": False, **health,
+                            "checkedDispatches": [], "retriedEvents": []}
+
         checked_dispatches = []
         retried_events = []
 
@@ -1108,6 +1184,7 @@ class NotifyRelayController:
         return {
             "ok": True,
             "dryRun": False,
+            **health,
             "checkedDispatches": checked_dispatches,
             "retriedEvents": retried_events,
         }
@@ -1170,6 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("list-pending", help="List unsent or uninspected verified events")
     p_rec = sub.add_parser("reconcile", help="One-shot sweep for watchdog / periodic recovery")
+    p_rec.add_argument("--ensure-service", action="store_true", help="Check and recover the GUI LaunchAgent before delivery")
     p_rec.add_argument("--dry-run", action="store_true", help="Inspect pending dispatches/events without mutating state")
     sub.add_parser("status", help="Show relay ledger and socket status")
 
@@ -1219,7 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "list-pending":
         res = ctrl.list_pending()
     elif args.cmd == "reconcile":
-        res = ctrl.reconcile_once(dry_run=bool(args.dry_run))
+        res = ctrl.reconcile_once(dry_run=args.dry_run, check_service=args.ensure_service)
     elif args.cmd == "mark-inspected":
         res = ctrl.mark_inspected(args.event_ref_id, args.note)
     elif args.cmd == "confirm-undelivered":

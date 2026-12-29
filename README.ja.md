@@ -168,6 +168,7 @@ t3-dispatch start \
 
 - 既存スレッドへの追加発注は `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --origin-session-id "<uuid>" --prompt "..."` を使用します。
 - 単発ウォッチャーは `running`・`waiting` 等の非終端状態をそのまま継続待機し、対象ランが真の終端状態（`completed` / `failed` / `cancelled` 等）に達した時点（または新版へ置き換えられた時点）で終了します。取りこぼしや 4 時間超のランは **10 分間隔の定期 `reconcile` LaunchAgent**（`local.muse-notify-relay.reconcile`、`scripts/install-reconcile-launchd.sh`）が回収します。
+- 定期ジョブは `t3-lane-relay reconcile --ensure-service` を実行します。登録済みサービスの終了時は `KeepAlive=true` で再起動します。巡回時には配達前に GUI ドメインとソケットの `status` 応答を確認し、未ロードなら `bootstrap`、無応答が続けば `kickstart -k` で復旧します。`~/.muse-relay/logs/reconcile.log` の `serviceHealth.state` と台帳の `serviceRecoveries`（復旧・失敗の直近100件）で結果を確認できます。
 
 ### 2. 実行レーン側：完了・停止・失敗の候補提出
 
