@@ -31,7 +31,7 @@ Usage:
   muse-relay mark-inspected <id> [--note "..."]
                                     Mark a verified event as inspected
   muse-relay confirm-undelivered <id>
-                                    Allow one retry after confirming a send_unknown event did not arrive
+                                    Allow one retry after confirming an exhausted or send_unknown event did not arrive
 `);
 }
 

@@ -371,23 +371,15 @@ async def run_async_tests():
             })
             assert r3c["ok"] is False and "forbidden_fields" in r3c["error"]
 
-            # Valid verified event delivers strictly fixed template to fallback side-chat UUID
-            # when not present in ledger, and extracts messageId from nested response.result.message_id
+            # A syntactically valid unknown reference must never reach fallback.
             n_res = await rpc_unix(notify_sock, {
                 "op": "send_verified_event",
                 "eventRefId": "evt-20261225-112233445566",
                 "category": "完了",
                 "dedupKey": "dk-valid0001",
             })
-            assert n_res["ok"] is True and n_res["deliveryState"] == "sent_acked"
-            assert n_res["sessionId"] == test_sid
-            assert n_res["routing"] == "fallback_session"
-            assert n_res["messageId"] == "user-msg-1"
-            assert n_res["httpStatus"] == 200
-            assert n_res["template"] == "[MUSE-RELAY-EVENT] ref=evt-20261225-112233445566 status=完了"
-            assert len(fake_session.sent) == 1
-            assert fake_session.sent[0]["device"] is None
-            assert fake_session.sent[0]["session_id"] == test_sid
+            assert n_res["deliveryState"] == "unverified_ledger_event"
+            assert not fake_session.sent
 
             # Direct originSessionId routing via trusted ledger (NO session field over socket)
             direct_work = tmp / "direct-work"
@@ -480,6 +472,16 @@ async def run_async_tests():
             assert fb_res["routing"] == "fallback_session"
             assert fake_session.sent[-1]["session_id"] == test_sid
 
+            assert fake_session.sent[-1]["device"] is None
+            assert fb_res["messageId"] == "user-msg-2"
+            assert fb_res["httpStatus"] == 200
+            matched = {"op": "send_verified_event", "eventRefId": fb_res["eventRefId"],
+                       "category": "完了", "dedupKey": fb_res["dedupKey"]}
+            for mismatch in ({"category": "停止"}, {"dedupKey": "dk-err00001"}):
+                blocked = await rpc_unix(notify_sock, {**matched, **mismatch})
+                assert blocked["deliveryState"] == "unverified_ledger_event"
+            assert len(fake_session.sent) == 2
+
             # 3) Corrupted non-UUID originSessionId in ledger fails closed (never falls back silently)
             direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:3"
             direct_ctrl.register_dispatch(
@@ -510,38 +512,23 @@ async def run_async_tests():
                 "status": 400,
                 "response": {"ok": False, "error": {"code": "invalid_params", "message": "invalid session_id"}},
             }
-            n_err = await rpc_unix(notify_sock, {
-                "op": "send_verified_event",
-                "eventRefId": "evt-20261225-223344556677",
-                "category": "完了",
-                "dedupKey": "dk-err00001",
-            })
+            n_err = await rpc_unix(notify_sock, matched)
             assert n_err["ok"] is False
             assert n_err["deliveryState"] == "rejected_by_muse"
             assert n_err["httpStatus"] == 400
             assert n_err["error"] == "invalid_params: invalid session_id"
 
             # Fail-closed when notify_session_id is unset OR non-UUID slug
-            svc_unset = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, notify_session_id="")
+            svc_unset = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, ledger_path=direct_ledger_file, notify_session_id="")
             svc_unset._routable = lambda: fake_session
-            res_unset = await svc_unset._dispatch_notify_request({
-                "op": "send_verified_event",
-                "eventRefId": "evt-20261225-999999999999",
-                "category": "完了",
-                "dedupKey": "dk-unsettest01",
-            })
+            res_unset = await svc_unset._dispatch_notify_request(matched)
             assert res_unset["ok"] is False and res_unset["deliveryState"] == "blocked_no_session_id"
 
-            svc_slug = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, notify_session_id="t3-lane-notify")
+            svc_slug = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, ledger_path=direct_ledger_file, notify_session_id="t3-lane-notify")
             svc_slug._routable = lambda: fake_session
             assert svc_slug.notify_session_id is None
             assert "UUID" in (svc_slug.notify_session_problem or "")
-            res_slug = await svc_slug._dispatch_notify_request({
-                "op": "send_verified_event",
-                "eventRefId": "evt-20261225-999999999998",
-                "category": "完了",
-                "dedupKey": "dk-slugtest01",
-            })
+            res_slug = await svc_slug._dispatch_notify_request(matched)
             assert res_slug["ok"] is False and res_slug["deliveryState"] == "blocked_no_session_id"
 
             # NotifyRelayController + watch_single_run
@@ -691,6 +678,15 @@ async def run_async_tests():
             assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5")["outcome"] == "retry_waiting"
             fake_clock[0] += 30
             assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5")["outcome"] == "pending_watchdog_recovery"
+
+            exhausted = ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id=t3_state["latestRunId"])
+            assert exhausted["outcome"] == "retry_exhausted_pending_watchdog"
+            recovered = ctrl.confirm_undelivered(exhausted["eventRefId"])["delivery"]
+            assert recovered["attempts"] == 3 and recovered["maxAttempts"] == 4
+            assert not ctrl.confirm_undelivered(exhausted["eventRefId"])["ok"]
+            rpc_mode["mode"] = "ok"
+            assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001",
+                run_id=t3_state["latestRunId"])["outcome"] == "sent_acked"
 
             # Permanent 4xx rejection stops immediately without retry_waiting
             rpc_mode["mode"] = "http_400"
@@ -870,6 +866,68 @@ async def run_async_tests():
             # After 完了 is sent_acked, reconcile excludes the run
             rec_legacy_after = ctrl.reconcile_once(dry_run=True)
             assert legacy_run_id not in {d["runId"] for d in rec_legacy_after["checkedDispatches"]}
+
+            # An unregistered claim cannot create a candidate or delivery. Only the
+            # watcher/reconciler may advance an existing assignment to a newer ordinal.
+            state = dict(t3_state, status="waiting")
+            calls = []
+            follow = NotifyRelayController(
+                ledger_path=tmp / "follow.json", t3_show_runner=lambda tid: dict(state),
+                socket_rpc=lambda *args: calls.append(args) or {"ok": True, "deliveryState": "sent_acked"})
+            old = "run:thread:mcp%3Athread-001:ordinal:1"
+            new = old[:-1] + "2"
+            fields = dict(task_id="follow", thread_id="mcp:thread-001", run_id=old)
+            assert follow.submit_candidate(**fields, claimed_status="completed")["error"] == "unregistered_dispatch"
+            assert not follow.ledger.load()["events"] and not follow.ledger.load()["candidates"] and not calls
+            broken_path = tmp / "broken.json"
+            broken_path.write_text("{")
+            try:
+                NotifyRelayController(ledger_path=broken_path).register_dispatch(**fields)
+                raise AssertionError("corrupt ledger was overwritten")
+            except ValueError:
+                assert broken_path.read_text() == "{"
+            original = follow.register_dispatch(**fields, origin_session_id=origin_sid,
+                assigned_provider=state["providerInstanceId"], assigned_model=state["model"],
+                work_dir=str(work_dir), expected_artifacts=[str(artifact_file)])["dispatch"]
+            state["latestRunId"] = new
+            assert follow.submit_candidate(**fields, claimed_status="completed")["error"] == "run_id_not_latest"
+            for bad in (old[:-1] + "0", new.replace("001", "002"), "unexpected"):
+                state["latestRunId"] = bad
+                assert follow.verify_and_relay(**fields)["error"] == "run_id_not_latest"
+            state["latestRunId"] = new
+            assert follow.reconcile_once()["checkedDispatches"][0]["outcome"] == "deferred_still_running"
+            assert not calls
+            data = follow.ledger.load()
+            assert data["dispatches"][old]["supersededBy"] == new and data["latestTaskRun"]["follow"] == new
+            for key in ("originSessionId", "revision", "expectedArtifacts", "dispatchedAt"):
+                assert data["dispatches"][new][key] == original[key]
+            progress_file.write_text("done")
+            artifact_file.write_text("done")
+            state["status"] = "completed"
+            row = follow.reconcile_once()["checkedDispatches"][0]
+            assert row["runId"] == new and row["outcome"] == "sent_acked"
+            event = follow.show_event(row["eventRefId"])["event"]
+            assert event["category"] == "完了" and event["dispatchSnapshot"]["continuedFrom"] == old
+            assert not follow.reconcile_once()["checkedDispatches"] and len(calls) == 1
+
+            # A terminal successor already present at the first poll is verified
+            # in that poll, and an explicit assignment always wins.
+            later = new[:-1] + "4"
+            state["latestRunId"] = later
+            instant = NotifyRelayController(ledger_path=tmp / "instant.json",
+                t3_show_runner=lambda tid: dict(state), socket_rpc=follow.socket_rpc)
+            instant.register_dispatch(**fields, work_dir=str(work_dir))
+            progress_file.write_text("final")
+            row = instant.reconcile_once()["checkedDispatches"][0]
+            assert row["runId"] == later and row["outcome"] == "sent_acked"
+            assert instant.show_event(row["eventRefId"])["event"]["category"] == "完了"
+            conflict = NotifyRelayController(ledger_path=tmp / "conflict.json",
+                t3_show_runner=lambda tid: dict(state), socket_rpc=follow.socket_rpc)
+            conflict.register_dispatch(**fields)
+            conflict.register_dispatch(task_id="different", thread_id=state["threadId"], run_id=later)
+            assert conflict.verify_and_relay(**fields)["error"] == "run_id_not_latest"
+            assert conflict.ledger.load()["dispatches"][later]["taskId"] == "different"
+            assert len(calls) == 2
 
             print(json.dumps({
                 "ok": True,
@@ -1078,6 +1136,7 @@ async def main():
         display_name="MuseRelay-Mac",
         notify_session_id=${JSON.stringify(TEST_SESSION_UUID)},
         notify_socket_path=Path(${JSON.stringify(notifySock)}),
+        ledger_path=Path(${JSON.stringify(ledgerPath)}),
     )
     sess = MockSession()
     ready = {"connected": False}
@@ -1149,6 +1208,10 @@ asyncio.run(main())
     assert.equal(out.live.sessionId, TEST_SESSION_UUID);
     assert.equal(out.live.messageId, "live-msg-1");
     assert.ok(out.live.eventRefId && out.live.eventRefId.startsWith("evt-"));
+    const persisted = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
+    const probe = persisted.events[persisted.eventByRef[out.live.eventRefId]];
+    assert.equal(probe.dispatchSnapshot.originChannel, "verify-live");
+    assert.equal(probe.delivery.state, "sent_acked");
     assert.equal(fs.existsSync(reportPath), true);
 
     return {
@@ -1218,6 +1281,13 @@ sys.exit(1)
   };
 
   try {
+    const missingOrigin = spawnSync("bash", [
+      path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,
+      "--prompt", "Should fail before dispatch", "--no-watch",
+    ], { env, encoding: "utf8" });
+    assert.notEqual(missingOrigin.status, 0);
+    assert.ok(missingOrigin.stdout.includes("missing_originSessionId"));
+    assert.ok(!fs.existsSync(ledgerPath));
     const badOriginRes = spawnSync(
       "bash",
       [

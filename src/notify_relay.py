@@ -30,6 +30,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME_DIR = Path.home() / ".muse-relay"
@@ -50,6 +51,7 @@ NON_TERMINAL_STATUSES = frozenset({
     "queued",
     "pending",
     "starting",
+    "preparing",
     "in_progress",
     "waiting",
     "needs_input",
@@ -219,19 +221,15 @@ class RelayLedger:
     def load(self) -> dict[str, Any]:
         if not self.path.exists():
             return {"version": 1, "dispatches": {}, "latestTaskRun": {}, "candidates": {}, "events": {}, "eventByRef": {}}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("version", 1)
-                data.setdefault("dispatches", {})
-                data.setdefault("latestTaskRun", {})
-                data.setdefault("candidates", {})
-                data.setdefault("events", {})
-                data.setdefault("eventByRef", {})
-                return data
-        except (OSError, ValueError):
-            pass
-        return {"version": 1, "dispatches": {}, "latestTaskRun": {}, "candidates": {}, "events": {}, "eventByRef": {}}
+        # A live probe also writes here. Never replace an unreadable ledger with
+        # an empty one, which would orphan every previously issued reference.
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid relay ledger")
+        for key in ("dispatches", "latestTaskRun", "candidates", "events", "eventByRef"):
+            if not isinstance(data.setdefault(key, {}), dict):
+                raise ValueError(f"invalid relay ledger field: {key}")
+        return data
 
     def save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -579,6 +577,40 @@ class NotifyRelayController:
             revision_override=revision,
         )
 
+    def _follow_successor(self, dispatch: dict, latest: str) -> dict | None:
+        """Move an open dispatch forward only within its canonical T3 run namespace."""
+        old = dispatch["runId"]
+        thread = dispatch["threadId"]
+        task = dispatch["taskId"]
+        prefix = "run:thread:" + quote(thread, safe="") + ":ordinal:"
+        pattern = re.compile(re.escape(prefix) + r"([1-9][0-9]{0,17})")
+        before, after = pattern.fullmatch(old), pattern.fullmatch(latest)
+        if not before or not after or int(after[1]) <= int(before[1]):
+            return None
+        with self.ledger.locked():
+            data = self.ledger.load()
+            runs = data["dispatches"]
+            if (data["latestTaskRun"].get(task) != old or runs.get(old) != dispatch
+                    or latest in runs):
+                return None
+            # Never absorb another explicit assignment or lose a terminal delivery.
+            for rid in runs:
+                match = pattern.fullmatch(rid)
+                if match and int(match[1]) > int(before[1]):
+                    return None
+            if any(ev["dispatchSnapshot"]["runId"] == old and
+                   (ev.get("evidenceDowngrade") or
+                    ev["dedupTuple"]["terminalStatus"] in TERMINAL_STATUS_TO_CATEGORY)
+                   for ev in data["events"].values()):
+                return None
+            now = utc_now_iso()
+            runs[old].update(superseded=True, supersededBy=latest, supersededAt=now)
+            successor = dict(dispatch, runId=latest, continuedFrom=old, followedAt=now)
+            runs[latest] = successor
+            data["latestTaskRun"][task] = latest
+            self.ledger.save(data)
+            return successor
+
     def verify_and_relay(
         self,
         *,
@@ -631,14 +663,6 @@ class NotifyRelayController:
         t3_info = _extract_t3_fields(raw_t3)
         if t3_info["threadId"] and t3_info["threadId"] != thread_id:
             return {"ok": False, "outcome": "rejected", "error": "t3_thread_id_mismatch"}
-        if t3_info["latestRunId"] and t3_info["latestRunId"] != run_id:
-            return {
-                "ok": False,
-                "outcome": "rejected",
-                "error": "run_id_not_latest",
-                "latestRunId": t3_info["latestRunId"],
-            }
-
         assigned_provider = dispatch.get("assignedProvider") or ""
         assigned_model = dispatch.get("assignedModel") or ""
         if assigned_provider and t3_info["providerInstanceId"] and t3_info["providerInstanceId"] != assigned_provider:
@@ -659,6 +683,22 @@ class NotifyRelayController:
             }
 
         t3_status = t3_info["status"]
+        latest = t3_info["latestRunId"]
+        if latest and latest != run_id:
+            successor = None
+            if (source in ("dispatch_watcher", "reconcile")
+                    and t3_info["threadId"] == thread_id
+                    and (not assigned_provider or t3_info["providerInstanceId"] == assigned_provider)
+                    and (not assigned_model or t3_info["model"] == assigned_model)
+                    and (t3_status in NON_TERMINAL_STATUSES or t3_status in TERMINAL_STATUS_TO_CATEGORY)):
+                successor = self._follow_successor(dispatch, latest)
+            if not successor:
+                return {"ok": False, "outcome": "rejected", "error": "run_id_not_latest",
+                        "latestRunId": latest}
+            dispatch = successor
+            run_id = latest
+            prev_candidate = None
+
         if t3_status in NON_TERMINAL_STATUSES or not t3_status:
             return {
                 "ok": True,
@@ -793,6 +833,7 @@ class NotifyRelayController:
                         "taskId": dispatch["taskId"],
                         "threadId": dispatch["threadId"],
                         "runId": dispatch["runId"],
+                        "continuedFrom": dispatch.get("continuedFrom"),
                         "assignedProvider": dispatch["assignedProvider"],
                         "assignedModel": dispatch["assignedModel"],
                         "originChannel": dispatch["originChannel"],
@@ -829,7 +870,7 @@ class NotifyRelayController:
         if not should_deliver:
             return {"ok": False, "outcome": "internal_noop", "eventRefId": event_ref_id}
 
-        return self._attempt_deliver(dedup_key, event_ref_id, category)
+        return {**self._attempt_deliver(dedup_key, event_ref_id, category), "runId": run_id}
 
     def _attempt_deliver(self, dedup_key: str, event_ref_id: str, category: str) -> dict[str, Any]:
         rpc_res = self.socket_rpc(
@@ -980,8 +1021,15 @@ class NotifyRelayController:
             if not dk or dk not in data["events"]:
                 return {"ok": False, "error": "event_not_found"}
             ev = data["events"][dk]
-            if ev["delivery"]["state"] != "send_unknown":
+            if ev["delivery"]["state"] not in ("send_unknown", "pending_watchdog_recovery"):
                 return {"ok": False, "error": f"event_state_is_{ev['delivery']['state']}"}
+            if data["dispatches"][ev["dispatchSnapshot"]["runId"]].get("superseded"):
+                return {"ok": False, "error": "superseded_run"}
+            delivery = ev["delivery"]
+            delivery["lastRecovery"] = {
+                "confirmedAt": utc_now_iso(), "previousState": delivery["state"],
+                "previousError": delivery.get("lastError"), "attempts": delivery["attempts"],
+            }
             ev["delivery"]["state"] = "retry_waiting"
             ev["delivery"]["nextRetryAt"] = self.clock()
             if ev["delivery"]["attempts"] >= ev["delivery"]["maxAttempts"]:
@@ -1006,11 +1054,13 @@ class NotifyRelayController:
                 d
                 for d in data["dispatches"].values()
                 if not d.get("superseded") and d.get("runId") not in final_acked_runs
+                and d.get("threadId") != "mcp:step4-live-verify"
             ]
             retryable = [
                 ev
                 for ev in data["events"].values()
-                if ev["delivery"]["state"] in ("pending_send", "retry_waiting")
+                if not data["dispatches"].get(ev["dispatchSnapshot"]["runId"], {}).get("superseded")
+                and ev["delivery"]["state"] in ("pending_send", "retry_waiting")
                 and ev["delivery"]["attempts"] < ev["delivery"]["maxAttempts"]
                 and (
                     ev.get("evidenceDowngrade", False)
@@ -1048,7 +1098,9 @@ class NotifyRelayController:
             )
             checked_dispatches.append({
                 "taskId": d["taskId"],
-                "runId": d["runId"],
+                "runId": res.get("runId", d["runId"]),
+                **{k: res[k] for k in ("latestRunId", "eventRefId") if k in res},
+                **({"error": res["error"]} if res.get("outcome") == "rejected" else {}),
                 "outcome": res.get("outcome"),
                 "ok": res.get("ok"),
             })
@@ -1125,7 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("event_ref_id")
     p_ins.add_argument("--note", default="")
 
-    p_conf = sub.add_parser("confirm-undelivered", help="Confirm send_unknown event did not arrive in Muse history")
+    p_conf = sub.add_parser("confirm-undelivered", help="Confirm a send_unknown or exhausted event did not arrive before retrying")
     p_conf.add_argument("event_ref_id")
 
     args = ap.parse_args(argv)

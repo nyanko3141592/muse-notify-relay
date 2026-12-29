@@ -341,70 +341,37 @@ class MuseRelayService(Service):
     def _resolve_target_session(
         self, event_ref_id: str, dedup_key: str, category: str
     ) -> tuple[str | None, str, str | None]:
-        """Resolve destination session strictly from the trusted ledger dispatch record, or fall back to fixed session.
+        """Only a matched, current dispatch may use either destination."""
+        blocked = (None, "blocked", "unverified_ledger_event")
+        if not self.ledger_path:
+            return blocked
+        try:
+            st = os.lstat(self.ledger_path)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+                return blocked
+            data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+            if data["eventByRef"][event_ref_id] != dedup_key:
+                return blocked
+            ev = data["events"][dedup_key]
+            snap = ev["dispatchSnapshot"]
+            run_id = snap["runId"]
+            dispatch = data["dispatches"][run_id]
+            if (
+                ev["eventRefId"] != event_ref_id or ev["dedupKey"] != dedup_key
+                or ev["category"] != category or dispatch["superseded"]
+                or data["latestTaskRun"][snap["taskId"]] != run_id
+                or any(dispatch[k] != snap[k] for k in ("runId", "threadId", "taskId", "revision"))
+                or dispatch.get("originSessionId") != snap.get("originSessionId")
+            ):
+                return blocked
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return blocked
 
-        Security invariant:
-        - Never trusts any session field in socket requests (`forbidden_fields` rejects extra keys).
-        - Reads `originSessionId` exclusively from `dispatches[runId]` (written only by orchestrator
-          `register-dispatch`) after verifying the `(eventRefId, dedupKey, category, runId)` linkage
-          and ensuring the dispatch is not superseded.
-        - Falls back to `self.notify_session_id` (fixed audit/fallback side chat) when unset or when
-          the event is not in the configured ledger (e.g., isolated `verify --live`).
-        """
-        if self.ledger_path:
-            try:
-                st = os.lstat(self.ledger_path)
-            except OSError:
-                st = None
-
-            if st is not None:
-                if not stat.S_ISREG(st.st_mode):
-                    log.warning("ignoring non-regular ledger path %s for originSessionId lookup", self.ledger_path)
-                elif (st.st_mode & 0o022) != 0:
-                    log.warning(
-                        "ignoring group/world-writable ledger path %s for originSessionId lookup",
-                        self.ledger_path,
-                    )
-                else:
-                    try:
-                        data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError) as exc:
-                        log.warning("failed reading ledger %s for originSessionId lookup: %s", self.ledger_path, exc)
-                        data = None
-
-                    if isinstance(data, dict):
-                        event_by_ref = data.get("eventByRef")
-                        events = data.get("events")
-                        dispatches = data.get("dispatches")
-                        if (
-                            isinstance(event_by_ref, dict)
-                            and isinstance(events, dict)
-                            and isinstance(dispatches, dict)
-                            and event_by_ref.get(event_ref_id) == dedup_key
-                        ):
-                            ev = events.get(dedup_key)
-                            snap = ev.get("dispatchSnapshot") if isinstance(ev, dict) else None
-                            if (
-                                isinstance(ev, dict)
-                                and isinstance(snap, dict)
-                                and ev.get("eventRefId") == event_ref_id
-                                and ev.get("category") == category
-                            ):
-                                run_id = snap.get("runId")
-                                dispatch = dispatches.get(run_id) if isinstance(run_id, str) else None
-                                if (
-                                    isinstance(dispatch, dict)
-                                    and not dispatch.get("superseded")
-                                    and dispatch.get("taskId") == snap.get("taskId")
-                                    and dispatch.get("threadId") == snap.get("threadId")
-                                ):
-                                    raw_origin_sid = dispatch.get("originSessionId")
-                                    if raw_origin_sid is not None and str(raw_origin_sid).strip():
-                                        origin_sid = str(raw_origin_sid).strip()
-                                        if _SESSION_ID_RE.fullmatch(origin_sid):
-                                            return origin_sid, "origin_session", None
-                                        return None, "origin_session", "invalid_origin_session_id"
-
+        origin = dispatch.get("originSessionId")
+        if origin:
+            if isinstance(origin, str) and _SESSION_ID_RE.fullmatch(origin):
+                return origin, "origin_session", None
+            return None, "origin_session", "invalid_origin_session_id"
         if self.notify_session_id:
             return self.notify_session_id, "fallback_session", None
         return None, "fallback_session", self.notify_session_problem or "notify_session_id_not_configured"
@@ -455,11 +422,9 @@ class MuseRelayService(Service):
         )
         if not target_session_id:
             self._notify_rejected_count += 1
-            dstate = (
-                "invalid_origin_session_id"
-                if resolve_err == "invalid_origin_session_id"
-                else "blocked_no_session_id"
-            )
+            dstate = resolve_err if resolve_err in (
+                "invalid_origin_session_id", "unverified_ledger_event"
+            ) else "blocked_no_session_id"
             return {
                 "ok": False,
                 "deliveryState": dstate,

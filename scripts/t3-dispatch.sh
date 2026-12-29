@@ -19,7 +19,7 @@ Usage:
     --project <workspace-dir> \
     (--prompt <text> | --prompt-file <path>) \
     [--origin <channel-ref>] \
-    [--origin-session-id <side-chat-uuid>] \
+    --origin-session-id <side-chat-uuid> \
     [--progress <path/to/PROGRESS.md>] \
     [--artifact <path/to/output> ...] \
     [--task-id <id>] \
@@ -36,7 +36,7 @@ Usage:
     --work-dir <workspace-dir> \
     (--prompt <text> | --prompt-file <path>) \
     [--origin <channel-ref>] \
-    [--origin-session-id <side-chat-uuid>] \
+    --origin-session-id <side-chat-uuid> \
     [--progress <path/to/PROGRESS.md>] \
     [--artifact <path/to/output> ...] \
     [--task-id <id>] \
@@ -49,8 +49,8 @@ Notes:
   - Always use this wrapper (or `~/.local/bin/t3-dispatch`) instead of raw `t3 thread start|send`
     so `run_id` is registered in `~/.muse-relay/relay-ledger.json` immediately.
   - `--origin` records the requester chat reference (default: "main") for `t3-lane-relay show`.
-  - `--origin-session-id` (optional UUID) routes verified completion alerts directly to the
-    originating side chat; when omitted, alerts fall back to the configured fixed session.
+  - `--origin-session-id` (required UUID) routes verified completion alerts directly to the
+    originating side chat. Missing or invalid UUIDs stop dispatch before calling T3.
   - `--progress` defaults to `<workspace-dir>/PROGRESS.md`; `--artifact` is repeatable.
   - `--task-id` is auto-generated if omitted.
 EOF

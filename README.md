@@ -137,7 +137,7 @@ muse-relay status
 # Run 7 non-destructive preflight checks (works even before pairing)
 muse-relay verify
 
-# Post-pairing live check (sends 1 controlled fixed-template event via isolated temp ledger)
+# Post-pairing live check (sends 1 controlled fixed-template event with a persistent ledger reference)
 muse-relay verify --live
 ```
 
@@ -149,7 +149,7 @@ muse-relay verify --live
 
 ### 1. Orchestrator: standard dispatch wrapper (required) + detached per-run watcher
 
-**Ledger registration is a strict prerequisite for all notifications** — threads launched via raw `t3 thread start|send` without registration are ignored by `reconcile` and rejected by `lane-notify submit`. Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--origin-session-id` (direct delivery to the originating side chat; falls back to the configured fixed UUID side chat when unset), `--progress`, and `--artifact` are registered immediately before the watcher starts:
+**Ledger registration is a strict prerequisite for all notifications** — threads launched via raw `t3 thread start|send` without registration are ignored by `reconcile` and rejected by `lane-notify submit`. Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--origin-session-id` (required origin UUID, checked before launch), `--progress`, and `--artifact` are registered immediately before the watcher starts:
 
 ```bash
 t3-dispatch start \
@@ -163,7 +163,11 @@ t3-dispatch start \
   --revision "r1"
 ```
 
-- For follow-up prompts on an existing thread, use `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."`.
+The watcher and `reconcile` can follow a higher T3 run ordinal on the same open thread. They check the assigned provider and model, keep the original dispatch time, evidence requirements and destination, and mark the old run superseded. A separate registered run or a terminal event prevents automatic takeover. A lane claim cannot advance the ledger. Use `t3-lane-relay show <eventRefId>` to inspect `dispatchSnapshot.threadId`, `runId`, `continuedFrom` and `originChannel`.
+
+The service rejects unknown or mismatched ledger references (`unverified_ledger_event`). Only a matched dispatch without an origin UUID can use the fixed session. This includes legacy records and `verify --live` probes, which use a synthetic thread and persist as `originChannel=verify-live`. Probe files are temporary. Live verification uses a dry run for reconciliation to avoid sending unrelated events.
+
+- For follow-up prompts on an existing thread, use `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --origin-session-id "<uuid>" --prompt "..."`.
 - The per-run watcher stays alive through non-terminal states (`running`, `waiting`, etc.) and exits as soon as its run reaches a true terminal status (`completed`, `failed`, `cancelled`, etc.) or is superseded. Periodic recovery runs every **10 minutes** via the `local.muse-notify-relay.reconcile` LaunchAgent (`scripts/install-reconcile-launchd.sh`).
 
 ### 2. Execution lane: submit a completion / stop / failure candidate
@@ -200,7 +204,7 @@ t3-lane-relay reconcile
 t3-lane-relay reconcile --dry-run
 ```
 
-> Events that hit the retry cap (`pending_watchdog_recovery`) or timed out with ambiguous acknowledgement (`send_unknown`) are never blindly resent. Inspect them via `t3-lane-relay list-pending`; for `send_unknown`, only call `t3-lane-relay confirm-undelivered <eventRefId>` after confirming the event is absent from Muse chat history.
+> Events that hit the retry cap (`pending_watchdog_recovery`) or timed out with ambiguous acknowledgement (`send_unknown`) are never blindly resent. Inspect them via `t3-lane-relay list-pending`; for either state, only call `t3-lane-relay confirm-undelivered <eventRefId>` after confirming the event is absent from Muse chat history.
 
 ---
 

@@ -5,7 +5,7 @@
  * Modes:
  *   (default / --preflight)     Non-destructive pre-pairing verification checks
  *   --live                      Full post-pairing live verification (sends ONE controlled
- *                               fixed-template event via isolated temp ledger over live
+ *                               fixed-template event using a registered live probe over live
  *                               notify-relay.sock, verifies dedup, show, and reconcile)
  *   --wait-for-pairing          Wait until token + pairing + connection are detected,
  *                               then automatically trigger `--live` verification!
@@ -27,7 +27,7 @@ Usage:
 
 Options:
   (default)             Run non-destructive 7-point preflight checks (safe before pairing)
-  --live                Run post-pairing live verification (sends 1 controlled fixed-template event via isolated temp ledger)
+  --live                Run post-pairing live verification (sends 1 controlled fixed-template event using a registered live probe)
   --wait-for-pairing    Wait until token + pairing + connection are detected, then auto-run --live
   --no-send             With --live, verify live connection without sending a test notification
   --wait-timeout <sec>  Wait timeout for --wait-for-pairing (default: 1800)
@@ -277,11 +277,12 @@ work_dir = tmp / "work"
 work_dir.mkdir()
 progress = work_dir / "PROGRESS.md"
 artifact = work_dir / "STEP4-VERIFY.txt"
-ledger = tmp / "relay-ledger.json"
+ledger = Path(${JSON.stringify(cfg.resolved.ledgerPath)})
 
-task_id = f"step4-verify-{int(time.time())}"
+probe_id = time.time_ns()
+task_id = f"step4-verify-{probe_id}"
 thread_id = "mcp:step4-live-verify"
-run_id = f"run:step4-live-verify:{int(time.time())}"
+run_id = f"run:step4-live-verify:{probe_id}"
 
 t3_mock = lambda tid: {
     "threadId": thread_id,
@@ -303,7 +304,7 @@ reg = ctrl.register_dispatch(
     run_id=run_id,
     assigned_provider="step4-verifier",
     assigned_model="verify-probe",
-    origin_channel="main",
+    origin_channel="verify-live",
     work_dir=str(work_dir),
     progress_path=str(progress),
     revision="r1",
@@ -330,13 +331,13 @@ dup = ctrl.submit_candidate(
     revision="r1",
 )
 shown = ctrl.show_event(sent["eventRefId"]) if sent.get("eventRefId") else {"ok": False}
-rec = ctrl.reconcile_once()
+rec = ctrl.reconcile_once(dry_run=True)
 
 print(json.dumps({
     "sent": sent,
     "dup": dup,
     "shownOk": bool(shown.get("ok") and shown.get("isCurrentRevision")),
-    "reconcileOk": bool(rec.get("ok")),
+    "reconcileOk": bool(rec.get("ok") and all(d["runId"] != run_id for d in rec["checkedDispatches"])),
     "reconcileRetried": len(rec.get("retriedEvents", [])),
 }, ensure_ascii=False))
 `;

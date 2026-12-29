@@ -136,6 +136,7 @@ def watch_single_run(
             run_id=run_id,
             source="dispatch_watcher",
         )
+        run_id = res.get("runId", run_id)
         outcome = res.get("outcome")
 
         if outcome == "deferred_still_running":
@@ -205,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument(
             "--origin-session-id",
             default="",
-            help="Optional origin side-chat session UUID for direct completion delivery (falls back to fixed session if unset)",
+            help="Required origin side-chat session UUID for direct completion delivery",
         )
         p.add_argument("--progress", default="", help="Expected PROGRESS.md path (defaults to <work-dir>/PROGRESS.md)")
         p.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
@@ -251,7 +252,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     origin_session_id = (args.origin_session_id or "").strip()
-    if origin_session_id and not is_valid_session_id(origin_session_id):
+    if not origin_session_id:
+        print(json.dumps({"ok": False, "error": "missing_originSessionId"}))
+        return 1
+    if not is_valid_session_id(origin_session_id):
         print(json.dumps({"ok": False, "error": "invalid_originSessionId"}, ensure_ascii=False))
         return 1
 

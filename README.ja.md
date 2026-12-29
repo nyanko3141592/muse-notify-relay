@@ -136,7 +136,7 @@ muse-relay status
 # ペアリング前でも実行できる 7 項目の前段チェック
 muse-relay verify
 
-# ペアリング完了後のライブ疎通チェック（隔離一時台帳で定型通知を 1 件送信・重複抑止・reconcile を確認）
+# ペアリング完了後のライブ疎通チェック（本番台帳に検証記録を残し、定型通知を 1 件送信・重複抑止・reconcile を確認）
 muse-relay verify --live
 ```
 
@@ -148,7 +148,7 @@ muse-relay verify --live
 
 ### 1. オーケストレーター側：標準発注ラッパー（必須）＋単発ウォッチャー起動
 
-**すべての通知は台帳登録が前提**です。生の `t3 thread start|send` で未登録のまま起動したスレッドは `reconcile` の巡回対象外となり、`lane-notify submit` でも拒否されます。発注時は必ず [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・`--origin-session-id`（発注元サイドチャットへの直接配達先 UUID。未登録時は固定 UUID セッションへフォールバック）・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
+**すべての通知は台帳登録が前提**です。生の `t3 thread start|send` で未登録のまま起動したスレッドは `reconcile` の巡回対象外となり、`lane-notify submit` でも拒否されます。発注時は必ず [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`~/.local/bin/t3-dispatch`）経由で `run_id`・`--origin`・`--origin-session-id`（発注元サイドチャットの UUID。起動前に必須チェック）・`--progress`・`--artifact` の台帳登録とウォッチャー起動を一括実行します：
 
 ```bash
 t3-dispatch start \
@@ -162,7 +162,11 @@ t3-dispatch start \
   --revision "r1"
 ```
 
-- 既存スレッドへの追加発注は `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --prompt "..."` を使用します。
+単発ウォッチャーと `reconcile` は、追跡中の同一スレッドで T3 の run ordinal が増えると、担当プロバイダー・モデルを照合し、旧 run を superseded にします。発注日時・証拠条件・宛先は引き継ぎます。別の後続登録や終端イベントがある場合、またはレーンの自己申告だけでは切り替えません。`t3-lane-relay show <eventRefId>` の `dispatchSnapshot` で `threadId`・`runId`・`continuedFrom`・`originChannel` を確認できます。
+
+サービスは台帳にない参照や照合不一致を `unverified_ledger_event` で拒否します。固定セッションを使えるのは発注元 UUID のない照合済みの旧登録やライブ検証などに限ります。`verify --live` は合成スレッドを使い、`originChannel=verify-live` として台帳に記録します。検証用ファイルは一時保存です。他の案件を送信しないよう巡回確認は dry-run で行います。
+
+- 既存スレッドへの追加発注は `t3-dispatch send --thread-id "<id>" --work-dir "/path/to/workspace" --origin-session-id "<uuid>" --prompt "..."` を使用します。
 - 単発ウォッチャーは `running`・`waiting` 等の非終端状態をそのまま継続待機し、対象ランが真の終端状態（`completed` / `failed` / `cancelled` 等）に達した時点（または新版へ置き換えられた時点）で終了します。取りこぼしや 4 時間超のランは **10 分間隔の定期 `reconcile` LaunchAgent**（`local.muse-notify-relay.reconcile`、`scripts/install-reconcile-launchd.sh`）が回収します。
 
 ### 2. 実行レーン側：完了・停止・失敗の候補提出
@@ -199,7 +203,7 @@ t3-lane-relay reconcile
 t3-lane-relay reconcile --dry-run
 ```
 
-> 再送回数上限に達したイベント（`pending_watchdog_recovery`）や応答タイムアウトによる受理不明イベント（`send_unknown`）は自動再送されません。`t3-lane-relay list-pending` で一覧を確認し、`send_unknown` が履歴に未着と確認できた場合のみ `t3-lane-relay confirm-undelivered <eventRefId>` で 1 回だけ再送を許可します。
+> 再送回数上限に達したイベント（`pending_watchdog_recovery`）や応答タイムアウトによる受理不明イベント（`send_unknown`）は自動再送されません。`t3-lane-relay list-pending` で一覧を確認し、どちらも未着と確認できた場合のみ `t3-lane-relay confirm-undelivered <eventRefId>` で 1 回だけ再送を許可します。
 
 ---
 
