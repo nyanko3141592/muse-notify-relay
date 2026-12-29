@@ -137,7 +137,7 @@ fi
 
 echo "[step] Linking CLI commands into ${BIN_DIR}..."
 run_step mkdir -p "$BIN_DIR"
-for cmd in muse-relay lane-notify t3-lane-relay t3-dispatch-watch; do
+for cmd in decision-api muse-relay lane-notify t3-lane-relay t3-dispatch-watch; do
   src="${PROJECT_DIR}/bin/${cmd}"
   dst="${BIN_DIR}/${cmd}"
   run_step chmod +x "$src"

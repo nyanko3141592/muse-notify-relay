@@ -120,6 +120,23 @@ lane-notify submit \
 
 ### 4. Orchestrator (Muse Assistant) Procedure
 
+#### Decision API before dispatch
+
+Use either generation command below. Set `id` to a returned record ID for `show`. From the checkout, `bin/decision-api` works with Node.js 22+ without installing the relay.
+
+```sh
+decision-api --request 'メモを検索したい' --decision 'タイトルと本文を検索し、新しい順に表示する'
+decision-api --stdin < examples/decision-request.json
+decision-api list
+decision-api show "$id"
+```
+
+Supply nonempty strings for `request` (original summary) and `decision` (Shiro's plan). Both go to Gemini via `~/.local/bin/gemini-api`. Use a logged-in GUI session for Keychain access on the mini. Keep secrets out of inputs. History is plaintext under `~/.decision-api/history/` (directory 0700, files 0600). Listing and lookup are local.
+
+Check `source` before dispatch. A missing CLI, authentication error, 60-second timeout, provider failure or invalid response returns `source: "template"` and `fallbackReason` with exit code 0. Each nonblank plan line becomes one todo. Refine generic criteria before dispatch. Invalid input or failed storage exits nonzero.
+
+For `source: "gemini"` also review each `todos[]` entry against the decision. Include the record ID, `title`, `content` and `acceptanceCriteria` in the prompt file for §4.1. Use `recommendedLane` as advice. Shiro selects the provider and model and dispatches explicitly.
+
 #### 4.1 Standard dispatch procedure (always use `scripts/t3-dispatch.sh` / `t3-dispatch`)
 
 Always use [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch` by `scripts/install.sh`) instead of raw `t3 thread start|send`. In one command it:
@@ -391,6 +408,23 @@ lane-notify submit \
 ---
 
 ### 4. 発注側（Muse アシスタント／オーケストレーター）の手順
+
+#### Decision API 発注前の手順
+
+生成は先頭の2コマンドのどちらかを使います。照会時は返された ID をシェル変数 `id` に設定します。Node.js 22 以上ならリレー未導入でもリポジトリ直下の `bin/decision-api` を実行できます。
+
+```sh
+decision-api --request 'メモを検索したい' --decision 'タイトルと本文を検索し、新しい順に表示する'
+decision-api --stdin < examples/decision-request.json
+decision-api list
+decision-api show "$id"
+```
+
+`request` は元の依頼要旨、`decision` はシロが決めた方針です。どちらも空でない文字列で、`~/.local/bin/gemini-api` 経由で Gemini に送信します。mini では Keychain を利用できる GUI ログインセッションで実行してください。秘密情報は入力しないでください。履歴は `~/.decision-api/history/`（ディレクトリ 0700、ファイル 0600）に平文で保存します。一覧と照会はローカルで完結します。
+
+`source` を必ず確認します。CLI 不在、認証失敗、60秒のタイムアウト、API エラー、応答形式不備の場合は `source: "template"` と `fallbackReason` を返し、正常終了します。決定内容の空行を除く1行につき1件に分解するため、発注前に完了条件を具体化してください。入力不備や保存失敗では異常終了します。
+
+`source: "gemini"` の場合も、シロが `todos[]` を決定内容と照合します。履歴 ID と各項目の `title`、`content`、`acceptanceCriteria` を次節の発注文ファイルに入れます。`recommendedLane` を参考にシロが発注先を選び、次節の手順で発注します。CLI は自動発注しません。
 
 #### 4.1 発注の標準手順（必須：`scripts/t3-dispatch.sh`／`t3-dispatch` を使用）
 

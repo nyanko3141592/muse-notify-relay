@@ -142,6 +142,12 @@ muse-relay verify --live
 
 ---
 
+## Decision API
+
+発注前にシロが依頼要旨と決定した方針を渡すと、独立した Node.js CLI が todo を JSON で返します。リポジトリ直下で `bin/decision-api --stdin < examples/decision-request.json` を実行できます。インストール後のコマンド名は `decision-api` です。シロが内容を確認してから `t3-dispatch` で Codex に発注します。[使い方と履歴](./USAGE.md#decision-api-発注前の手順)
+
+入力の2項目を `~/.local/bin/gemini-api` 経由で Gemini に送信します。待受ポートは開きません。履歴はローカルに保存し、生成に失敗した場合はテンプレートを使用した理由を返します。
+
 ## 日常の使い方
 
 > 運用全体の詳細（カバレッジ制約・状態分類ルール・発注元サイドチャット直接配達・トラブル対応）は **[`USAGE.md`](./USAGE.md)** を参照してください。

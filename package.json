@@ -30,7 +30,8 @@
     "lane-notify": "./bin/lane-notify",
     "t3-lane-relay": "./bin/t3-lane-relay",
     "t3-dispatch-watch": "./bin/t3-dispatch-watch",
-    "t3-dispatch": "./scripts/t3-dispatch.sh"
+    "t3-dispatch": "./scripts/t3-dispatch.sh",
+    "decision-api": "./bin/decision-api"
   },
   "scripts": {
     "setup:venv": "bash scripts/setup-venv.sh",
@@ -43,7 +44,7 @@
     "setup": "node src/cli.mjs setup",
     "verify": "node scripts/verify-step4.mjs",
     "verify:step4": "node scripts/verify-step4.mjs",
-    "test": "node scripts/test-relay.mjs",
+    "test": "node scripts/test-relay.mjs && node --test scripts/test-decision.mjs",
     "audit:dist": "node scripts/audit-dist.mjs"
   }
 }

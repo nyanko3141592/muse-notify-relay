@@ -1,0 +1,56 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { generate } from '../src/decision/generate.mjs';
+
+const usage = `decision-api --request <summary> --decision <plan>
+decision-api --stdin < request.json
+decision-api list
+decision-api show <id>`;
+const directory = join(homedir(), '.decision-api', 'history');
+const recordName = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/;
+const read = name => JSON.parse(readFileSync(join(directory, name), 'utf8'));
+
+function run(args) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (args[0] === 'list' && args.length === 1) {
+    return readdirSync(directory).filter(name => recordName.test(name)).map(name => {
+      const { id, createdAt, request, source, todos } = read(name);
+      return { id, createdAt, request, source, count: todos.length };
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  if (args[0] === 'show' && args.length === 2 && recordName.test(args[1] + '.json')) {
+    return read(args[1] + '.json');
+  }
+  const values = args.length === 1 && args[0] === '--stdin'
+    ? JSON.parse(readFileSync(0, 'utf8'))
+    : parseArgs({ args, options: {
+        request: { type: 'string' }, decision: { type: 'string' },
+      } }).values;
+  const request = values.request?.trim();
+  const decision = values.decision?.trim();
+  if (!request || !decision) throw new Error(usage);
+  const input = { request, decision };
+  const id = randomUUID();
+  const record = { id, createdAt: new Date().toISOString(), ...input, ...generate(input) };
+  const path = join(directory, id + '.json');
+  writeFileSync(path + '.tmp', JSON.stringify(record) + '\n', { flag: 'wx', mode: 0o600 });
+  renameSync(path + '.tmp', path);
+  return record;
+}
+
+const args = process.argv.slice(2);
+if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
+  console.log(usage);
+} else {
+  try {
+    console.log(JSON.stringify(run(args), null, 2));
+  } catch (error) {
+    console.error(error.code === 'ENOENT' ? 'Decision not found' :
+      error.syscall ? `Decision history error: ${error.code}` : usage);
+    process.exitCode = 1;
+  }
+}

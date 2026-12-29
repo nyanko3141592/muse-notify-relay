@@ -143,6 +143,12 @@ muse-relay verify --live
 
 ---
 
+## Decision API
+
+Before dispatch, Shiro passes the request summary and chosen plan to a standalone Node.js CLI. Run `bin/decision-api --stdin < examples/decision-request.json` from the checkout or use the installed `decision-api` command. Review the returned todos before handing them to Codex via `t3-dispatch`. [Usage and history](./USAGE.md#decision-api-before-dispatch)
+
+Generation sends both fields to Gemini through `~/.local/bin/gemini-api`. The CLI opens no listener. It saves records locally and explicitly reports template fallback when generation fails.
+
 ## Daily Operations
 
 > For the full operational reference (coverage constraints, status classification, direct `originSessionId` routing, and troubleshooting), see **[`USAGE.md`](./USAGE.md)**.
