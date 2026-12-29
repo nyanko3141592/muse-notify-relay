@@ -198,6 +198,12 @@ def is_within_dir(target: Path, base: Path) -> bool:
         return False
 
 
+def run_ordinal(thread_id: str, run_id: str) -> int:
+    prefix = "run:thread:" + quote(thread_id, safe="") + ":ordinal:"
+    match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]{0,17})", run_id)
+    return int(match[1]) if match else 0
+
+
 def origin_error(session_id: str, fallback: str) -> str | None:
     if not session_id:
         return "missing_originSessionId"
@@ -616,8 +622,8 @@ class NotifyRelayController:
         if all(probe) and (not re.fullmatch(r"step4-verify-[0-9]+", task_id)
                            or run_id != "run:step4-live-verify:" + task_id.removeprefix("step4-verify-")):
             return {"ok": False, "error": "invalid_verify_dispatch"}
-        if run_id.startswith("run:thread:") and not re.fullmatch(
-                "run:thread:" + re.escape(quote(thread_id, safe="")) + r":ordinal:[1-9][0-9]{0,17}", run_id):
+        ordinal = run_ordinal(thread_id, run_id)
+        if run_id.startswith("run:thread:") and not ordinal:
             return {"ok": False, "error": "invalid_runId"}
 
         now_iso = utc_now_iso()
@@ -645,12 +651,8 @@ class NotifyRelayController:
             prev_run_id = data["latestTaskRun"].get(task_id)
             if run_id in data["dispatches"]:
                 return {"ok": False, "error": "run_already_registered"}
-            if run_id.startswith("run:thread:"):
-                prefix, ordinal = run_id.rsplit(":", 1)
-                for rid in data["dispatches"]:
-                    base, _, number = rid.rpartition(":")
-                    if base == prefix and number.isdigit() and int(number) > int(ordinal):
-                        return {"ok": False, "error": "stale_run_ordinal"}
+            if ordinal and any(run_ordinal(thread_id, rid) > ordinal for rid in data["dispatches"]):
+                return {"ok": False, "error": "stale_run_ordinal"}
             if prev_run_id and (all(probe) or data["dispatches"].get(prev_run_id, {}).get("originChannel") == "verify-live"):
                 return {"ok": False, "error": "invalid_verify_dispatch"}
             superseded_prev = None
@@ -727,10 +729,8 @@ class NotifyRelayController:
         old = dispatch["runId"]
         thread = dispatch["threadId"]
         task = dispatch["taskId"]
-        prefix = "run:thread:" + quote(thread, safe="") + ":ordinal:"
-        pattern = re.compile(re.escape(prefix) + r"([1-9][0-9]{0,17})")
-        before, after = pattern.fullmatch(old), pattern.fullmatch(latest)
-        if not before or not after or int(after[1]) <= int(before[1]):
+        before = run_ordinal(thread, old)
+        if not before or run_ordinal(thread, latest) <= before:
             return None
         with self.ledger.locked():
             data = self.ledger.load()
@@ -740,8 +740,7 @@ class NotifyRelayController:
                 return None
             # Never absorb another explicit assignment or lose a terminal delivery.
             for rid in runs:
-                match = pattern.fullmatch(rid)
-                if match and int(match[1]) > int(before[1]):
+                if run_ordinal(thread, rid) > before:
                     return None
             if any(ev["dispatchSnapshot"]["runId"] == old and
                    (ev.get("evidenceDowngrade") or
@@ -1284,11 +1283,21 @@ class NotifyRelayController:
                 if not ev.get("evidenceDowngrade", False)
                 and ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
             }
+            # T3 show only exposes the latest run. Once a newer assignment is
+            # registered, older ordinals cannot be followed or verified via show.
+            # Keep their event history and eligible delivery retries independent.
+            highest = {}
+            ordinals = {}
+            for rid, record in data["dispatches"].items():
+                thread = record["threadId"]
+                ordinals[rid] = run_ordinal(thread, rid)
+                highest[thread] = max(highest.get(thread, 0), ordinals[rid])
             active_dispatches = [
                 d
                 for d in data["dispatches"].values()
                 if not d.get("superseded") and d.get("runId") not in final_runs
                 and d.get("threadId") != "mcp:step4-live-verify"
+                and ordinals[d["runId"]] in (0, highest[d["threadId"]])
             ]
             retryable = [
                 ev

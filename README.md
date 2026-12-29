@@ -180,7 +180,7 @@ t3-dispatch start \
   --revision "r1"
 ```
 
-The watcher and `reconcile` can follow a higher T3 run ordinal on the same open thread. They check the assigned provider and model, keep the original dispatch time, evidence requirements and destination, and mark the old run superseded. A separate registered run or a terminal event prevents automatic takeover. A lane claim cannot advance the ledger. Use `t3-lane-relay show <eventRefId>` to inspect `dispatchSnapshot.threadId`, `runId`, `continuedFrom` and `originChannel`.
+The watcher and `reconcile` can follow a higher T3 run ordinal on the same open thread. They check the assigned provider and model, keep the original dispatch time, evidence requirements and destination, and mark the old run superseded. A separate registered run or a terminal event prevents automatic takeover. Once a higher ordinal is registered, periodic checks skip T3 queries for older ordinals while retaining their delivery history and eligible retries. A lane claim cannot advance the ledger. Use `t3-lane-relay show <eventRefId>` to inspect `dispatchSnapshot.threadId`, `runId`, `continuedFrom` and `originChannel`.
 
 The service rejects unknown or mismatched ledger references (`unverified_ledger_event`). Only a matched dispatch without an origin UUID can use the fixed session. This includes legacy records and `verify --live` probes, which use a synthetic thread and persist as `originChannel=verify-live`. Probe files are temporary. Live verification uses a dry run for reconciliation to avoid sending unrelated events.
 

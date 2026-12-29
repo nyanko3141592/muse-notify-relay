@@ -179,7 +179,7 @@ t3-dispatch start \
   --revision "r1"
 ```
 
-単発ウォッチャーと `reconcile` は、追跡中の同一スレッドで T3 の run ordinal が増えると、担当プロバイダー・モデルを照合し、旧 run を superseded にします。発注日時・証拠条件・宛先は引き継ぎます。別の後続登録や終端イベントがある場合、またはレーンの自己申告だけでは切り替えません。`t3-lane-relay show <eventRefId>` の `dispatchSnapshot` で `threadId`・`runId`・`continuedFrom`・`originChannel` を確認できます。
+単発ウォッチャーと `reconcile` は、追跡中の同一スレッドで T3 の run ordinal が増えると、担当プロバイダー・モデルを照合し、旧 run を superseded にします。発注日時・証拠条件・宛先は引き継ぎます。別の後続登録や終端イベントがある場合、またはレーンの自己申告だけでは切り替えません。後続の ordinal が登録済みなら、旧世代の配達履歴と再送対象を保持したまま、定期巡回での旧世代への T3 照会を省きます。`t3-lane-relay show <eventRefId>` の `dispatchSnapshot` で `threadId`・`runId`・`continuedFrom`・`originChannel` を確認できます。
 
 サービスは台帳にない参照や照合不一致を `unverified_ledger_event` で拒否します。固定セッションを使えるのは発注元 UUID のない照合済みの旧登録やライブ検証などに限ります。`verify --live` は合成スレッドを使い、`originChannel=verify-live` として台帳に記録します。検証用ファイルは一時保存です。他の案件を送信しないよう巡回確認は dry-run で行います。
 

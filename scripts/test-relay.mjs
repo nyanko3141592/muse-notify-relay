@@ -1035,6 +1035,8 @@ async def run_async_tests():
             conflict.register_dispatch(origin_session_id=origin_sid, task_id="different", thread_id=state["threadId"], run_id=later)
             assert conflict.verify_and_relay(**fields)["error"] == "run_id_not_latest"
             assert conflict.ledger.load()["dispatches"][later]["taskId"] == "different"
+            pending = conflict.reconcile_once(dry_run=True)["checkedDispatches"]
+            assert [row["runId"] for row in pending] == [later]
             assert len(calls) == 2
 
             print(json.dumps({
