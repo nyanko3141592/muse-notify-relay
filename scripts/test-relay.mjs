@@ -244,7 +244,7 @@ from service import HealthOnlyExecutor, MuseRelayService, read_sdk_token_from_fd
 from unittest.mock import patch
 from musegadget import identity as mg_identity
 from musegadget.executor import Account
-from notify_relay import NotifyRelayController
+from notify_relay import NotifyRelayController, _verify_artifacts
 from t3_dispatch_watch import watch_single_run
 
 DUMMY_TOKEN = "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0"
@@ -415,7 +415,16 @@ async def run_async_tests():
             )
             assert bad_reg["ok"] is False and bad_reg["error"] == "invalid_originSessionId"
 
-            # 1) Registered with originSessionId -> delivers directly to origin_sid
+            direct_ctrl.fallback_session = test_sid
+            for sid, channel, error in [
+                (test_sid, "cron:example", "reserved_fallback_session"),
+                (origin_sid, "verify-live", "invalid_verify_dispatch"),
+            ]:
+                reg = direct_ctrl.register_dispatch(task_id="bad", thread_id="mcp:bad", run_id="bad",
+                                                    origin_session_id=sid, origin_channel=channel)
+                assert reg == {"ok": False, "error": error}
+            # 1) Delivery to origin with only an external registered journal
+            journal = tmp / "external-progress.md"
             ok_reg = direct_ctrl.register_dispatch(
                 task_id="task-direct-origin",
                 thread_id="mcp:direct-thread-1",
@@ -425,11 +434,11 @@ async def run_async_tests():
                 origin_channel="side-chat:direct-target",
                 origin_session_id=origin_sid,
                 work_dir=str(direct_work),
-                progress_path=str(direct_progress),
+                progress_path=str(journal),
                 revision="r1",
             )
             assert ok_reg["ok"] is True and ok_reg["dispatch"]["originSessionId"] == origin_sid
-            direct_progress.write_text("# Direct Routing\\nCompleted after dispatch.\\n", encoding="utf-8")
+            journal.write_text("# Direct Routing\\nCompleted after dispatch.\\n", encoding="utf-8")
             direct_res = await send_via_real_socket(
                 direct_ctrl,
                 task_id="task-direct-origin",
@@ -445,6 +454,8 @@ async def run_async_tests():
             assert lines[1].startswith("task=task-direct-origin observedAt=") and "遅延" not in lines[1]
             shown_direct = direct_ctrl.show_event(direct_res["eventRefId"])
             assert shown_direct["ok"] is True
+            evidence = shown_direct["event"]["artifactVerification"]
+            assert evidence["evidenceOk"] and not evidence["progressWithinWorkDir"]
             assert shown_direct["event"]["dispatchSnapshot"]["originSessionId"] == origin_sid
             assert shown_direct["event"]["delivery"]["sessionId"] == origin_sid
             assert shown_direct["event"]["delivery"]["routing"] == "origin_session"
@@ -490,6 +501,10 @@ async def run_async_tests():
             def render(seconds):
                 return format_fixed_notify_template(fb_res["eventRefId"], "完了", event, 1577836800 + seconds)
             assert "遅延" not in render(599) and "遅延配達" in render(600)
+            missing = {**event, "dedupTuple": {"terminalStatus": "completed_missing_evidence"}}
+            for category in ("停止", "証拠未確認"):
+                body = format_fixed_notify_template(fb_res["eventRefId"], category, missing, 1577836800)
+                assert "status=証拠未確認" in body and "T3=completed" in body and "停止" not in body
             event["dispatchSnapshot"]["assignedProvider"] = "verify-probe"
             assert "【検証プローブ】 provider=verify-probe" in render(0)
             assert "遅延配達" in render(600) and "プローブ" in render(600)
@@ -697,7 +712,37 @@ async def run_async_tests():
             t3_state["status"] = "completed"
             ctrl.register_dispatch(task_id="task-no-ev", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:3", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(empty_dir), revision="r1")
             no_ev = ctrl.verify_and_relay(task_id="task-no-ev", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:3")
-            assert no_ev["category"] == "停止"
+            assert no_ev["category"] == "証拠未確認"
+            assert ctrl.show_event(no_ev["eventRefId"])["event"]["dedupTuple"]["terminalStatus"] == "completed_missing_evidence"
+
+            external = tmp.resolve() / "shared-progress.md"
+            external.write_text("done")
+            other = tmp / "unregistered.txt"
+            other.write_text("unrelated")
+            record = dict(workDir=str(empty_dir), progressPath=str(external),
+                          dispatchedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            check = _verify_artifacts(record, progress_override=str(other))
+            assert check["evidenceOk"] and not check["progressWithinWorkDir"]
+            assert check["progressPath"] == str(external)
+            later = time.time() + 120
+            os.utime(external, (later, later))
+            assert not _verify_artifacts(record, completed_at=record["dispatchedAt"])["evidenceOk"]
+            old = time.time() - 3600
+            os.utime(external, (old, old))
+            assert not _verify_artifacts(record, declared_artifacts=[str(other)])["evidenceOk"]
+            record["expectedArtifacts"] = [str(external)]
+            record["progressPath"] = ""
+            def verify_external():
+                return _verify_artifacts(record, declared_artifacts=[str(external)],
+                                         expected_artifacts=record["expectedArtifacts"])["evidenceOk"]
+            assert not verify_external()
+            external.write_text("updated")
+            assert verify_external()
+            external.unlink()
+            external.symlink_to(other)
+            assert not verify_external()
+            record["progressPath"] = str(external)
+            assert not _verify_artifacts(record)["evidenceOk"]
 
             # send_unknown non-resend + confirm_undelivered
             rpc_mode["mode"] = "send_unknown"
@@ -765,11 +810,11 @@ async def run_async_tests():
                 assigned_model="model-a",
                 origin_channel="side-chat:origin-alpha",
                 work_dir=str(art_dir),
-                expected_artifacts=[str(stale_art), "/etc/passwd"],
+                expected_artifacts=[str(stale_art)],
                 revision="r1",
             )
             stale_res = ctrl.verify_and_relay(task_id="task-exp-stale", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:8")
-            assert stale_res["ok"] is True and stale_res["category"] == "停止"
+            assert stale_res["ok"] is True and stale_res["category"] == "証拠未確認"
             # Updating the expected artifact later lets reconcile deliver final 完了
             stale_art.write_text("updated\\n", encoding="utf-8")
             rec_dry = ctrl.reconcile_once(dry_run=True)
@@ -777,7 +822,7 @@ async def run_async_tests():
             # Already-delivered final run (ordinal:1) is excluded from reconcile, downgraded ordinal:8 is included
             assert "run:thread:mcp%3Athread-001:ordinal:1" not in checked_runs
             assert "run:thread:mcp%3Athread-001:ordinal:8" in checked_runs
-            fresh_res = ctrl.verify_and_relay(task_id="task-exp-stale", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:8")
+            fresh_res = ctrl.verify_and_relay(declared_artifacts=["/etc/passwd"], task_id="task-exp-stale", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:8")
             assert fresh_res["ok"] is True and fresh_res["category"] == "完了"
             shown_exp = ctrl.show_event(fresh_res["eventRefId"])
             assert shown_exp["event"]["dispatchSnapshot"]["originChannel"] == "side-chat:origin-alpha"
@@ -1320,9 +1365,19 @@ sys.exit(1)
     MUSE_RELAY_LEDGER: ledgerPath,
     MUSE_RELAY_LOGS_DIR: logsDir,
     T3_BIN: mockT3,
+    MUSE_RELAY_SESSION_ID: TEST_SESSION_UUID,
   };
 
   try {
+    for (const mode of [["start", "--project", workDir], ["send", "--thread-id", "mcp:test"]]) {
+      const fixed = spawnSync("bash", [
+        path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), ...mode,
+        "--prompt", "reject before T3", "--origin", "cron:check",
+        "--origin-session-id", TEST_SESSION_UUID, "--no-watch",
+      ], { env, encoding: "utf8" });
+      assert.equal(JSON.parse(fixed.stdout).error, "reserved_fallback_session");
+      assert.ok(!fs.existsSync(ledgerPath));
+    }
     const missingOrigin = spawnSync("bash", [
       path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,
       "--prompt", "Should fail before dispatch", "--no-watch",
@@ -1381,6 +1436,13 @@ sys.exit(1)
     assert.equal(startRes.originSessionId, TEST_ORIGIN_SESSION_UUID);
     assert.equal(startRes.expectedArtifacts.length, 1);
 
+    const probe = spawnSync("bash", [
+      path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,
+      "--prompt", "reject reserved probe", "--origin", "verify-live",
+      "--origin-session-id", TEST_ORIGIN_SESSION_UUID, "--no-watch",
+    ], { env, encoding: "utf8" });
+    assert.equal(JSON.parse(probe.stdout).error, "invalid_verify_dispatch");
+
     const sendRes = JSON.parse(
       runOrThrow(
         "bash",
@@ -1397,8 +1459,8 @@ sys.exit(1)
           "Follow-up turn",
           "--origin",
           "side-chat:demo-origin",
-          "--origin-session-id",
-          TEST_ORIGIN_SESSION_UUID,
+          "--origin-from-run-id",
+          startRes.runId,
           "--provider",
           "antigravity",
           "--model",

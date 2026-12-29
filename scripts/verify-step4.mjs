@@ -352,7 +352,7 @@ print(json.dumps({
         const errPart = liveEventResult.sent?.error ? `, error=${liveEventResult.sent.error}` : "";
         add(
           "live_relay_delivery",
-          sentOk && liveEventResult.sent?.template?.includes("【検証プローブ】 provider=verify-probe") && dupOk && liveEventResult.shownOk && liveEventResult.reconcileOk,
+          sentOk && liveEventResult.sent?.routing === "fallback_session" && liveEventResult.sent?.template?.includes("【検証プローブ】 provider=verify-probe") && dupOk && liveEventResult.shownOk && liveEventResult.reconcileOk,
           `outcome=${liveEventResult.sent?.outcome}, eventRefId=${liveEventResult.sent?.eventRefId || "-"}, sessionId=${liveEventResult.sent?.sessionId || "-"}, messageId=${liveEventResult.sent?.messageId || "-"}${httpStatusPart}${errPart}, dupSuppressed=${dupOk}, showOk=${liveEventResult.shownOk}, reconcileOk=${liveEventResult.reconcileOk}`,
           { result: liveEventResult }
         );

@@ -11,7 +11,7 @@ official `musegadget` SDK:
   exposing only read-only `device.health`.
 - Exposes ONLY a single 0600 restricted notification relay Unix socket (`notify-relay.sock`)
   accepting ONLY `status`, `relay_status`, ledger-backed `send_recovery`, and `send_verified_event` (verified eventRefId +
-  category 完了/停止/失敗). Arbitrary message bodies, arbitrary `session_id` overrides,
+  category 完了/証拠未確認/停止/失敗). Arbitrary message bodies, arbitrary `session_id` overrides,
   `subscribe_chat`, `wait`, and `device` hints are strictly rejected.
 - Delivers verified events to the dispatch's trusted `originSessionId` (registered in the local
   0600 relay ledger solely by the orchestrator's `register-dispatch`), falling back to the
@@ -47,7 +47,7 @@ _SESSION_ID_RE = re.compile(
 )
 _EVENT_REF_RE = re.compile(r"^evt-[A-Za-z0-9_-]{8,64}$")
 _DEDUP_KEY_RE = re.compile(r"^[A-Za-z0-9:._-]{8,160}$")
-_ALLOWED_NOTIFY_CATEGORIES = frozenset({"完了", "停止", "失敗"})
+_ALLOWED_NOTIFY_CATEGORIES = frozenset({"完了", "証拠未確認", "停止", "失敗"})
 _ALLOWED_NOTIFY_REQUEST_KEYS = frozenset({"op", "eventRefId", "category", "dedupKey"})
 _SDK_TOKEN_RE = re.compile(r"^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")
 NOTIFY_SEND_TIMEOUT_S = 15.0
@@ -156,7 +156,7 @@ def format_fixed_notify_template(event_ref_id: str, category: str, event: dict, 
     if not _EVENT_REF_RE.fullmatch(event_ref_id):
         raise ValueError("invalid eventRefId format")
     if category not in _ALLOWED_NOTIFY_CATEGORIES:
-        raise ValueError("invalid category (must be 完了, 停止, or 失敗)")
+        raise ValueError("invalid category")
     snap = event["dispatchSnapshot"]
     task = snap["taskId"]
     if not _ID_RE.fullmatch(task):
@@ -169,6 +169,10 @@ def format_fixed_notify_template(event_ref_id: str, category: str, event: dict, 
         label = "observedAt"
     when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if stamp is not None else "unknown"
     detail = f"task={task} {label}={when}"
+    if event.get("dedupTuple", {}).get("terminalStatus") == "completed_missing_evidence":
+        # Older watchers and retries may still carry the legacy stopped category.
+        category = "証拠未確認"
+        detail += " T3=completed 証拠照合待ち"
     if stamp is not None and now - stamp >= DELAY_SECONDS:
         detail += " 【遅延配達】"
     if (snap.get("assignedProvider") == "verify-probe" or verification.get("providerInstanceId") == "verify-probe"
@@ -393,7 +397,8 @@ class MuseRelayService(Service):
 
         origin = dispatch.get("originSessionId")
         if origin:
-            if isinstance(origin, str) and _SESSION_ID_RE.fullmatch(origin):
+            if (isinstance(origin, str) and _SESSION_ID_RE.fullmatch(origin)
+                    and origin.lower() != (self.notify_session_id or "").lower()):
                 return origin, "origin_session", None, ev
             return None, "origin_session", "invalid_origin_session_id", None
         if self.notify_session_id:

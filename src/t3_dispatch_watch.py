@@ -30,7 +30,7 @@ if str(SRC_DIR) not in sys.path:
 from notify_relay import (  # noqa: E402
     NotifyRelayController,
     default_t3_show_runner,
-    is_valid_session_id,
+    origin_error,
     resolve_relay_config,
     resolve_t3_bin,
 )
@@ -203,13 +203,15 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--provider", default="", help="Expected providerInstanceId (e.g. claudeAgent, codex, antigravity)")
         p.add_argument("--model", default="", help="Expected model identifier")
         p.add_argument("--origin", default="main", help="Original requester channel/chat reference")
-        p.add_argument(
+        origin = p.add_mutually_exclusive_group()
+        origin.add_argument("--origin-from-run-id", help="Inherit the requester UUID from this exact registered run")
+        origin.add_argument(
             "--origin-session-id",
             default="",
-            help="Required origin side-chat session UUID for direct completion delivery",
+            help="Origin side-chat session UUID for direct completion delivery",
         )
         p.add_argument("--progress", default="", help="Expected PROGRESS.md path (defaults to <work-dir>/PROGRESS.md)")
-        p.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
+        p.add_argument("--artifact", action="append", default=[], help="Expected output artifact path (repeatable)")
         p.add_argument("--revision", default="r1", help="Dispatch revision identifier")
         p.add_argument("--max-sec", type=int, default=cfg["watchMaxSec"])
         p.add_argument("--no-watch", action="store_true", help="Register dispatch without spawning detached watcher")
@@ -252,11 +254,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     origin_session_id = (args.origin_session_id or "").strip()
-    if not origin_session_id:
-        print(json.dumps({"ok": False, "error": "missing_originSessionId"}))
-        return 1
-    if not is_valid_session_id(origin_session_id):
-        print(json.dumps({"ok": False, "error": "invalid_originSessionId"}, ensure_ascii=False))
+    if args.origin_from_run_id:
+        with ctrl.ledger.locked():
+            parent = ctrl.ledger.load()["dispatches"].get(args.origin_from_run_id)
+        if (not parent or parent.get("originChannel") == "verify-live"
+                or parent.get("threadId") == "mcp:step4-live-verify"
+                or parent.get("assignedProvider") == "verify-probe"):
+            print(json.dumps({"ok": False, "error": "invalid_origin_run"}))
+            return 1
+        origin_session_id = parent.get("originSessionId") or ""
+    error = origin_error(origin_session_id, ctrl.fallback_session)
+    if (args.origin.strip() == "verify-live" or "verify-probe" in (args.provider.strip(), args.model.strip())
+            or getattr(args, "thread_id", "") == "mcp:step4-live-verify"):
+        error = "invalid_verify_dispatch"
+    if error:
+        print(json.dumps({"ok": False, "error": error}))
         return 1
 
     task_id = args.task_id.strip() or _auto_task_id()

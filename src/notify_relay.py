@@ -6,7 +6,7 @@ Design guarantees:
 - Never sends arbitrary message bodies or arbitrary destinations to Muse.
 - Independently verifies every completion candidate via public `t3 thread show --json`
   and local artifact / PROGRESS.md inspection before emitting a fixed-template event
-  (`eventRefId` + category 完了/停止/失敗) to `notify-relay.sock`.
+  (`eventRefId` + category 完了/証拠未確認/停止/失敗) to `notify-relay.sock`.
 - Deduplicates strictly by `(taskId, runId, terminalStatus, revision)` persisted in an
   atomic, flock-protected ledger (`~/.muse-relay/relay-ledger.json`, mode 0600).
 - Never blindly resends on `send_unknown` (timeout / ambiguous ack); caps retries on
@@ -198,6 +198,16 @@ def is_within_dir(target: Path, base: Path) -> bool:
         return False
 
 
+def origin_error(session_id: str, fallback: str) -> str | None:
+    if not session_id:
+        return "missing_originSessionId"
+    if not is_valid_session_id(session_id):
+        return "invalid_originSessionId"
+    if session_id.lower() == fallback.strip().lower():
+        return "reserved_fallback_session"
+    return None
+
+
 class RelayLedger:
     """Atomic, flock-serialized JSON ledger for dispatches, candidates, and verified events."""
 
@@ -375,6 +385,7 @@ def _extract_t3_fields(t3_data: dict[str, Any]) -> dict[str, Any]:
 def _verify_artifacts(
     dispatch: dict[str, Any],
     *,
+    completed_at: str | None = None,
     progress_override: str | None = None,
     declared_artifacts: list[str] | None = None,
     expected_artifacts: list[str] | None = None,
@@ -383,22 +394,37 @@ def _verify_artifacts(
     work_dir = Path(work_dir_str).expanduser().resolve() if work_dir_str else None
     dispatched_epoch = parse_iso_ts(dispatch.get("dispatchedAt")) or 0.0
 
-    raw_progress = progress_override or dispatch.get("progressPath") or (str(work_dir / "PROGRESS.md") if work_dir else "")
-    progress_path = Path(raw_progress).expanduser() if raw_progress else None
+    completed_epoch = parse_iso_ts(completed_at)
+
+    def fresh(mtime: float, external: bool) -> bool:
+        # Shared journals may be updated by another run before a later reconcile.
+        return mtime >= dispatched_epoch - 1.0 and (
+            not external or completed_epoch is None or mtime <= completed_epoch + 1.0
+        )
+
+    # Registration stores canonical paths. Never re-resolve the allowlist itself:
+    # a link swapped after dispatch must not authorize a new target.
+    registered = dispatch.get("progressPath") or (str(work_dir / "PROGRESS.md") if work_dir else "")
+    progress_path = Path(registered) if registered else None
+    if progress_override:
+        candidate = Path(progress_override).expanduser()
+        if work_dir and is_within_dir(candidate, work_dir):
+            progress_path = candidate
     progress_within = bool(progress_path and work_dir and is_within_dir(progress_path, work_dir))
-    if progress_path and not work_dir:
-        progress_within = True
+    progress_allowed = progress_within
+    if progress_path and str(progress_path) == registered:
+        progress_allowed = progress_path.is_absolute() and str(progress_path.resolve()) == registered
 
     progress_exists = False
     progress_mtime = None
     progress_updated = False
     progress_sha = None
 
-    if progress_path and progress_within and progress_path.is_file():
+    if progress_path and progress_allowed and progress_path.is_file():
         st = progress_path.stat()
         progress_exists = True
         progress_mtime = st.st_mtime
-        progress_updated = st.st_mtime >= (dispatched_epoch - 1.0)
+        progress_updated = fresh(st.st_mtime, not progress_within)
         progress_sha = sha256_file_prefix(progress_path)
 
     combined: list[tuple[str, str]] = []
@@ -425,18 +451,21 @@ def _verify_artifacts(
         p = Path(raw_art).expanduser()
         if not p.is_absolute() and work_dir:
             p = work_dir / p
-        if work_dir and not is_within_dir(p, work_dir):
+        external = not work_dir or not is_within_dir(p, work_dir)
+        pinned = raw_art in dispatch.get("expectedArtifacts", [])
+        if (external and not pinned) or (pinned and str(p.resolve()) != raw_art):
             rejected_artifacts.append(raw_art)
             continue
         if p.is_file():
             st = p.stat()
             verified_artifacts.append({
                 "path": str(p.resolve()),
+                "external": external,
                 "source": art_source,
                 "exists": True,
                 "sizeBytes": st.st_size,
                 "sha256Prefix": sha256_file_prefix(p),
-                "updatedSinceDispatch": st.st_mtime >= (dispatched_epoch - 1.0),
+                "updatedSinceDispatch": fresh(st.st_mtime, external),
             })
         else:
             verified_artifacts.append({
@@ -449,7 +478,7 @@ def _verify_artifacts(
             })
 
     has_verified_artifact = any(
-        a["exists"] and (a["source"] != "dispatch" or a["updatedSinceDispatch"])
+        a["exists"] and (a["updatedSinceDispatch"] or (not a["external"] and a["source"] == "candidate"))
         for a in verified_artifacts
     )
     evidence_ok = bool((progress_exists and progress_updated) or has_verified_artifact)
@@ -542,6 +571,7 @@ class NotifyRelayController:
         clock: Callable[[], float] = time.time,
     ) -> None:
         cfg = resolve_relay_config()
+        self.fallback_session = cfg["sessionId"]
         self.ledger = RelayLedger(ledger_path or cfg["ledgerPath"])
         self.notify_socket_path = notify_socket_path or cfg["socketPath"]
         self.max_retry_attempts = max_retry_attempts if max_retry_attempts is not None else cfg["maxRetryAttempts"]
@@ -571,8 +601,14 @@ class NotifyRelayController:
                 return {"ok": False, "error": f"invalid_{label}"}
 
         raw_origin_sid = (origin_session_id or "").strip()
-        if raw_origin_sid and not is_valid_session_id(raw_origin_sid):
-            return {"ok": False, "error": "invalid_originSessionId"}
+        if raw_origin_sid:
+            error = origin_error(raw_origin_sid, self.fallback_session)
+            if error:
+                return {"ok": False, "error": error}
+        probe = (origin_channel.strip() == "verify-live", thread_id == "mcp:step4-live-verify",
+                 assigned_provider.strip() == "verify-probe", assigned_model.strip() == "verify-probe")
+        if any(probe) and (not all(probe) or raw_origin_sid):
+            return {"ok": False, "error": "invalid_verify_dispatch"}
 
         now_iso = utc_now_iso()
         resolved_work_dir = str(Path(work_dir).expanduser().resolve()) if work_dir else ""
@@ -810,6 +846,7 @@ class NotifyRelayController:
 
         artifact_info = _verify_artifacts(
             dispatch,
+            completed_at=t3_info.get("completedAt"),
             progress_override=merged_progress,
             declared_artifacts=merged_artifacts,
             expected_artifacts=list(dispatch.get("expectedArtifacts") or []),
@@ -820,7 +857,7 @@ class NotifyRelayController:
         evidence_downgrade = False
         if t3_status == "completed" and not artifact_info["evidenceOk"]:
             terminal_status = "completed_missing_evidence"
-            category = "停止"
+            category = "証拠未確認"
             evidence_downgrade = True
 
         lane_claim_mismatch = bool(
@@ -1271,11 +1308,11 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument(
         "--origin-session-id",
         default="",
-        help="Optional origin side-chat session UUID for direct delivery (falls back to fixed session if unset)",
+        help="Required requester UUID, distinct from the fixed fallback",
     )
     p_reg.add_argument("--work-dir", default="")
     p_reg.add_argument("--progress", default="")
-    p_reg.add_argument("--artifact", action="append", default=[], help="Expected output artifact path inside work-dir (repeatable)")
+    p_reg.add_argument("--artifact", action="append", default=[], help="Expected output artifact path (repeatable)")
     p_reg.add_argument("--revision", default="r1")
 
     p_sub = sub.add_parser("submit-candidate", help="Submit a lane completion/stop/failure candidate")
@@ -1313,6 +1350,10 @@ def main(argv: list[str] | None = None) -> int:
     ctrl = NotifyRelayController()
 
     if args.cmd == "register-dispatch":
+        error = origin_error(args.origin_session_id.strip(), ctrl.fallback_session)
+        if error:
+            print(json.dumps({"ok": False, "error": error}))
+            return 1
         res = ctrl.register_dispatch(
             task_id=args.task_id,
             thread_id=args.thread_id,
