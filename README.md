@@ -22,7 +22,7 @@ However, there is **no built-in return notification path** when a lane finishes,
 `muse-notify-relay` fills that missing return direction safely:
 
 - **Clone-and-run bundled package**: Includes the lane skill (`skills/lane-completion-notify`), dispatch/watch wrapper, signed macOS Keychain helper, CoreBluetooth pairing shim, LaunchAgent scripts, and config/env samples. All you supply are your **Muse Gadget SDK token** and a **one-time BLE pairing**.
-- **Independent verification & fixed-template alerts only**: Execution lanes never receive SDK tokens or free-form messaging access. Every completion candidate is independently verified via public `t3 thread show --json` plus local `PROGRESS.md` / artifact checks; events are emitted **only on true terminal T3 states** (`completed`, `failed`, `errored`, `cancelled`/`interrupted`/`stopped` — non-terminal states such as `running` and `waiting` are deferred without sending), and delivered as a fixed 1-line template (`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>`) directly to the ledger-registered originating side chat (`originSessionId`), falling back to the configured fixed UUID side chat when unset.
+- **Independent verification & fixed-template alerts only**: Execution lanes never receive SDK tokens or free-form messaging access. Every completion candidate is independently verified via public `t3 thread show --json` plus local `PROGRESS.md` / artifact checks; events are emitted **only on true terminal T3 states** (`completed`, `failed`, `errored`, `cancelled`/`interrupted`/`stopped` — non-terminal states such as `running` and `waiting` are deferred without sending), and delivered as a fixed alert beginning with (`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>`) directly to the ledger-registered originating side chat (`originSessionId`), falling back to the configured fixed UUID side chat when unset.
 - **BLE is for one-time pairing only; normal delivery uses WSS to the Muse VM**: Once paired (`MG-mac` / `macOS-Network`), BLE advertising stops and the macOS LaunchAgent connects directly to the Muse VM over outbound WSS/Noise. Live BLE pairing, outbound WSS connection, and both direct `originSessionId` and fallback fixed-session deliveries are verified on hardware *(away-from-home cellular/locked-phone push and long-idle reconnect remain in [Verification Status](#verification-status))*.
 
 ---
@@ -188,6 +188,17 @@ lane-notify submit \
 
 ### 3. Receiver (Muse assistant): inspect verified evidence & record inspection
 
+Keep parsing the first line unchanged. The second line identifies the task and the original UTC end time. For example, a delivery at least 600 seconds late reads
+
+```text
+[MUSE-RELAY-EVENT] ref=evt-20261229010000-123456789abc status=完了
+task=phase-2 completedAt=2026-12-29T01:00:00Z 【遅延配達】
+```
+
+The timestamp comes from the verified run. When the CLI omits it, the relay optionally reads only the matching thread/run's `completed_at` from the local T3 run projection (`$T3CODE_HOME/userdata/statev2.sqlite`, default home `~/.t3`, read-only). If unavailable, `observedAt` identifies the first ledger observation and supplies the lower bound for delay. Neither time authorizes delivery. `【検証プローブ】 provider=verify-probe` marks a live check. Neither a probe nor a recovery requires task review.
+
+After a successful watchdog repair, the fixed chat receives one `[MUSE-RELAY-RECOVERY]` with `reason` (unloaded or socket_unresponsive), `actions` and `recoveredAt`. Overlapping checks serialize. The socket accepts only `op=send_recovery` and a pending ledger `recoveryId` for this operation. Disconnected notices stay pending until another sweep. An ambiguous send stays `send_unknown` without automatic replay. Inspect `serviceRecoveries[].notice` for delivery status.
+
 When `[MUSE-RELAY-EVENT] ref=evt-... status=完了` arrives in the originating side chat (or the fixed fallback side chat if `originSessionId` was unset), inspect the verified evidence and mark it reviewed:
 
 ```bash
@@ -250,7 +261,7 @@ Store persistent user settings outside the repository in `~/.muse-relay/config.j
 
 - **Centralized Keychain storage; no keys given to lanes**: The signed `MuseRelayKeychainHelper.app` stores the SDK token in macOS Keychain with a self-only `SecAccess` ACL, injects it at startup only via an anonymous pipe FD (`--sdk-token-fd`), and scrubs env vars immediately. No `get`/`dump`/`export` command exists, and neither `lane-notify` nor the lane skill receives credentials or raw sockets.
 - **Safe migration of legacy plaintext tokens**: If a legacy `stateDir/sdk_token` file exists, it is imported into Keychain and verified via `SecItemCopyMatching` read-back **before** the legacy file is removed.
-- **No arbitrary message bodies or destination overrides**: `notify-relay.sock` (`0600`) accepts only `send_verified_event` (strictly validated `eventRefId`, `category`, `dedupKey`) and status queries. Free-form text, `session_id` / `originSessionId` overrides in payloads, and `subscribe_chat` are rejected; destinations are resolved strictly from orchestrator-trusted `register-dispatch` records in the local `0600` ledger (or fallback `notifyRelay.sessionId`), failing closed when unset.
+- **No arbitrary message bodies or destination overrides**: `notify-relay.sock` (`0600`) accepts only `send_verified_event` (strictly validated `eventRefId`, `category`, `dedupKey`), ledger-backed `send_recovery` and status queries. Free-form text, `session_id` / `originSessionId` overrides in payloads, and `subscribe_chat` are rejected; destinations are resolved strictly from orchestrator-trusted `register-dispatch` records in the local `0600` ledger (or fallback `notifyRelay.sessionId`), failing closed when unset.
 - **Remote execution commands disabled**: `HealthOnlyExecutor` blocks `system.run`, `file.read`, and `file.write`, exposing only read-only `device.health`.
 - **Same-UID limitation**: Under a normal user `LaunchAgent`, POSIX `0600`/`0700` permissions cannot completely isolate `~/.muse-relay/state/pairing.json` from arbitrary shell commands running as the same OS user. If strict process isolation is required, run the relay under a dedicated service account via `/Library/LaunchDaemons/` and expose only `notify-relay.sock` to a restricted group (`0660`).
 

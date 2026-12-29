@@ -240,7 +240,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, ${JSON.stringify(path.join(PROJECT_ROOT, "src"))})
-from service import HealthOnlyExecutor, MuseRelayService, read_sdk_token_from_fd
+from service import HealthOnlyExecutor, MuseRelayService, read_sdk_token_from_fd, format_fixed_notify_template
+from unittest.mock import patch
 from musegadget import identity as mg_identity
 from musegadget.executor import Account
 from notify_relay import NotifyRelayController
@@ -439,7 +440,9 @@ async def run_async_tests():
             assert direct_res["sessionId"] == origin_sid
             assert direct_res["routing"] == "origin_session"
             assert fake_session.sent[-1]["session_id"] == origin_sid
-            assert fake_session.sent[-1]["message"] == f"[MUSE-RELAY-EVENT] ref={direct_res['eventRefId']} status=完了"
+            lines = fake_session.sent[-1]["message"].splitlines()
+            assert lines[0] == f"[MUSE-RELAY-EVENT] ref={direct_res['eventRefId']} status=完了"
+            assert lines[1].startswith("task=task-direct-origin observedAt=") and "遅延" not in lines[1]
             shown_direct = direct_ctrl.show_event(direct_res["eventRefId"])
             assert shown_direct["ok"] is True
             assert shown_direct["event"]["dispatchSnapshot"]["originSessionId"] == origin_sid
@@ -448,6 +451,7 @@ async def run_async_tests():
 
             # 2) Registered WITHOUT originSessionId -> falls back to fixed test_sid
             direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:2"
+            direct_t3["completedAt"] = "2020-01-01T00:00:00Z"
             fb_reg = direct_ctrl.register_dispatch(
                 task_id="task-direct-fallback",
                 thread_id="mcp:direct-thread-1",
@@ -481,6 +485,43 @@ async def run_async_tests():
                 blocked = await rpc_unix(notify_sock, {**matched, **mismatch})
                 assert blocked["deliveryState"] == "unverified_ledger_event"
             assert len(fake_session.sent) == 2
+            assert fake_session.sent[-1]["message"].splitlines()[1] == "task=task-direct-fallback completedAt=2020-01-01T00:00:00Z 【遅延配達】"
+            event = direct_ctrl.show_event(fb_res["eventRefId"])["event"]
+            def render(seconds):
+                return format_fixed_notify_template(fb_res["eventRefId"], "完了", event, 1577836800 + seconds)
+            assert "遅延" not in render(599) and "遅延配達" in render(600)
+            event["dispatchSnapshot"]["assignedProvider"] = "verify-probe"
+            assert "【検証プローブ】 provider=verify-probe" in render(0)
+            assert "遅延配達" in render(600) and "プローブ" in render(600)
+
+            # Exercise the watchdog through the actual socket, without touching launchd.
+            with patch("notify_relay.ensure_service") as probe:
+                for reason, action in [("unloaded", "bootstrap"), ("socket_unresponsive", "kickstart")]:
+                    before = len(fake_session.sent)
+                    probe.return_value = {"state": "recovered", "reason": reason, "actions": [action]}
+                    report = await asyncio.to_thread(direct_ctrl._check_service)
+                    assert report["notice"] == "sent_acked", report
+                    assert fake_session.sent[-1]["session_id"] == test_sid
+                    assert fake_session.sent[-1]["message"] == f"[MUSE-RELAY-RECOVERY] 自動復旧 reason={reason} actions={action} recoveredAt={report['recoveredAt']}"
+                    req = {"op": "send_recovery", "recoveryId": report["recoveryId"]}
+                    for extra in ({}, {"session_id": origin_sid}, {"message": "inject"}, {"recoveryId": "a"*24}):
+                        assert not (await rpc_unix(notify_sock, {**req, **extra}))["ok"]
+                    probe.return_value = {"state": "healthy"}
+                    await asyncio.to_thread(direct_ctrl._check_service)
+                    assert len(fake_session.sent) == before + 1
+
+                # An offline sweep leaves the notice available. Once send starts,
+                # even a timeout and a replay of the same request must not resend.
+                probe.return_value = {"state": "recovered", "reason": "unloaded", "actions": ["bootstrap"]}
+                with patch.object(direct_ctrl, "socket_rpc", return_value={"deliveryState": "pending"}):
+                    pending = await asyncio.to_thread(direct_ctrl._check_service)
+                assert pending["notice"] == "pending"
+                probe.return_value = {"state": "healthy"}
+                with patch.object(fake_session, "send_chat", side_effect=asyncio.TimeoutError()) as send:
+                    await asyncio.to_thread(direct_ctrl._check_service)
+                    assert direct_ctrl.ledger.load()["serviceRecoveries"][-1]["notice"] == "send_unknown"
+                    retry = await rpc_unix(notify_sock, {"op": "send_recovery", "recoveryId": pending["recoveryId"]})
+                    assert not retry["ok"] and send.call_count == 1
 
             # 3) Corrupted non-UUID originSessionId in ledger fails closed (never falls back silently)
             direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:3"

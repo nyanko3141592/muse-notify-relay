@@ -1,4 +1,6 @@
 """Exercise the watchdog without controlling any real LaunchAgent."""
+import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -6,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from notify_relay import NotifyRelayController, ensure_service
+from notify_relay import NotifyRelayController, ensure_service, local_run_completion
 
 
 class RecoveryTests(unittest.TestCase):
@@ -19,6 +21,22 @@ class RecoveryTests(unittest.TestCase):
 
     def probe(self):
         return ensure_service(Path("test.sock"), self.rpc, control=self.control, sleep=lambda _: None)
+
+    def test_run_timestamp_is_optional_and_scoped(self):
+        home = self.ctrl.ledger.path.parent
+        with patch.dict(os.environ, {"T3CODE_HOME": str(home)}):
+            self.assertIsNone(local_run_completion("thread", "run"))
+            db = home / "userdata/statev2.sqlite"
+            db.parent.mkdir()
+            conn = sqlite3.connect(db)
+            self.addCleanup(conn.close)
+            self.assertIsNone(local_run_completion("thread", "run"))
+            conn.execute("CREATE TABLE orchestration_v2_projection_runs(thread_id, run_id, completed_at)")
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('thread','run','2026-12-29T01:00:00Z')")
+            conn.commit()
+            self.assertIsNone(local_run_completion("other", "run"))
+            self.assertIsNone(local_run_completion("thread", "other"))
+            self.assertEqual(local_run_completion("thread", "run"), "2026-12-29T01:00:00Z")
 
     def test_healthy_or_starting(self):
         self.rpc.side_effect = [TimeoutError(), {"ok": True, "status": {}}]
@@ -55,13 +73,16 @@ class RecoveryTests(unittest.TestCase):
         self.ctrl.reconcile_once(dry_run=True, check_service=True)
         self.ctrl.reconcile_once()
         probe.assert_not_called()
+        self.ctrl.socket_rpc = self.rpc
         for state in ("healthy", "recovered", "failed"):
             probe.return_value = {"state": state}
             result = self.ctrl.reconcile_once(check_service=True)
             self.assertEqual(result["ok"], state != "failed")
             self.assertEqual(result["serviceHealth"]["state"], state)
-        self.assertEqual(self.ctrl.ledger.load()["serviceRecoveries"],
-                         [{"state": "recovered"}, {"state": "failed"}])
+        self.rpc.assert_called_once()
+        history = self.ctrl.ledger.load()["serviceRecoveries"]
+        self.assertEqual([r["state"] for r in history], ["recovered", "failed"])
+        self.assertEqual(history[0]["notice"], "pending")
 
 
 if __name__ == "__main__":

@@ -270,7 +270,7 @@ async function runLiveVerification(preflight) {
 import json, sys, time
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(path.join(PROJECT_ROOT, "src"))})
-from notify_relay import NotifyRelayController
+from notify_relay import NotifyRelayController, utc_now_iso
 
 tmp = Path(${JSON.stringify(tmpDir)})
 work_dir = tmp / "work"
@@ -288,7 +288,8 @@ t3_mock = lambda tid: {
     "threadId": thread_id,
     "latestRunId": run_id,
     "status": "completed",
-    "providerInstanceId": "step4-verifier",
+    "completedAt": utc_now_iso(),
+    "providerInstanceId": "verify-probe",
     "model": "verify-probe",
     "error": None,
 }
@@ -302,7 +303,7 @@ reg = ctrl.register_dispatch(
     task_id=task_id,
     thread_id=thread_id,
     run_id=run_id,
-    assigned_provider="step4-verifier",
+    assigned_provider="verify-probe",
     assigned_model="verify-probe",
     origin_channel="verify-live",
     work_dir=str(work_dir),
@@ -351,7 +352,7 @@ print(json.dumps({
         const errPart = liveEventResult.sent?.error ? `, error=${liveEventResult.sent.error}` : "";
         add(
           "live_relay_delivery",
-          sentOk && dupOk && liveEventResult.shownOk && liveEventResult.reconcileOk,
+          sentOk && liveEventResult.sent?.template?.includes("【検証プローブ】 provider=verify-probe") && dupOk && liveEventResult.shownOk && liveEventResult.reconcileOk,
           `outcome=${liveEventResult.sent?.outcome}, eventRefId=${liveEventResult.sent?.eventRefId || "-"}, sessionId=${liveEventResult.sent?.sessionId || "-"}, messageId=${liveEventResult.sent?.messageId || "-"}${httpStatusPart}${errPart}, dupSuppressed=${dupOk}, showOk=${liveEventResult.shownOk}, reconcileOk=${liveEventResult.reconcileOk}`,
           { result: liveEventResult }
         );

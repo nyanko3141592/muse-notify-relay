@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -205,13 +206,14 @@ class RelayLedger:
         self.lock_path = path.parent / f".{path.name}.lock"
 
     @contextlib.contextmanager
-    def locked(self):
+    def locked(self, *, watchdog: bool = False):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        lock_path = self.lock_path.with_suffix(".watchdog.lock") if watchdog else self.lock_path
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -249,6 +251,24 @@ class RelayLedger:
             raise
 
 
+def local_run_completion(thread_id: str, run_id: str) -> str | None:
+    """Optional display metadata only. Never use the projection to authorize delivery."""
+    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3").expanduser()
+    db = home / "userdata/statev2.sqlite"
+    if not db.is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro",
+                                               uri=True, timeout=0.2)) as conn:
+            row = conn.execute(
+                "SELECT completed_at FROM orchestration_v2_projection_runs "
+                "WHERE thread_id=? AND run_id=?", (thread_id, run_id)
+            ).fetchone()
+            return row[0] if row else None
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def default_t3_show_runner(thread_id: str) -> dict[str, Any]:
     """Query public `t3 thread show --json <threadId>` independently."""
     t3_bin = resolve_t3_bin()
@@ -268,7 +288,10 @@ def default_t3_show_runner(thread_id: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("unexpected non-object output from t3 thread show --json")
     if "thread" in parsed and isinstance(parsed["thread"], dict):
-        return parsed["thread"]
+        parsed = parsed["thread"]
+    if (parsed.get("status") in TERMINAL_STATUS_TO_CATEGORY and parsed.get("threadId") == thread_id
+            and parsed.get("latestRunId") and not parsed.get("completedAt")):
+        parsed["completedAt"] = local_run_completion(thread_id, parsed["latestRunId"])
     return parsed
 
 
@@ -326,6 +349,10 @@ def _extract_t3_fields(t3_data: dict[str, Any]) -> dict[str, Any]:
         or (t3_data.get("latestRun", {}).get("model") if isinstance(t3_data.get("latestRun"), dict) else "")
         or ""
     ).strip()
+    latest = t3_data.get("latestRun") or {}
+    completed = t3_data.get("completedAt") or t3_data.get("endedAt")
+    if isinstance(latest, dict) and latest.get("runId") == latest_run_id:
+        completed = latest.get("completedAt") or latest.get("endedAt") or completed
     error = t3_data.get("error")
     if isinstance(error, dict):
         error = error.get("message") or json.dumps(error, ensure_ascii=False)
@@ -335,6 +362,7 @@ def _extract_t3_fields(t3_data: dict[str, Any]) -> dict[str, Any]:
         "threadId": thread_id,
         "latestRunId": latest_run_id,
         "status": status,
+        "completedAt": completed,
         "providerInstanceId": provider,
         "model": model,
         "error": error,
@@ -978,6 +1006,7 @@ class NotifyRelayController:
                     "sessionId": delivery["sessionId"],
                     "routing": delivery.get("routing"),
                     "messageId": delivery["museMessageId"],
+                    "template": rpc_res.get("template"),
                     "attempts": delivery["attempts"],
                 }
                 if delivery["lastHttpStatus"] is not None:
@@ -1098,21 +1127,43 @@ class NotifyRelayController:
             self.ledger.save(data)
             return {"ok": True, "eventRefId": event_ref_id, "delivery": ev["delivery"]}
 
+    def _check_service(self) -> dict:
+        # Serialize concurrent watchdogs across the probe and repair, independently
+        # of the delivery lock. A second sweep sees the now healthy service.
+        with self.ledger.locked(watchdog=True):
+            report = ensure_service(self.notify_socket_path, self.socket_rpc)
+            if report["state"] == "recovered":
+                report.update(recoveredAt=utc_now_iso(), notice="pending", recoveryId=os.urandom(12).hex())
+            with self.ledger.locked():
+                data = self.ledger.load()
+                history = data.get("serviceRecoveries", [])
+                if report["state"] != "healthy":
+                    history = data["serviceRecoveries"] = (history + [report])[-100:]
+                    self.ledger.save(data)
+                pending = [r["recoveryId"] for r in history if r.get("notice") == "pending"]
+            if report["state"] != "failed":
+                for ref in pending:
+                    try:
+                        reply = self.socket_rpc(self.notify_socket_path,
+                                                {"op": "send_recovery", "recoveryId": ref}, 25.0)
+                    except (OSError, ValueError):
+                        break
+                    if not isinstance(reply, dict):
+                        break
+                    if ref == report.get("recoveryId"):
+                        report["notice"] = reply.get("deliveryState", "pending")
+                    if reply.get("deliveryState") == "pending":
+                        break
+            return report
+
     def reconcile_once(self, *, dry_run: bool = False, check_service: bool = False) -> dict[str, Any]:
         health = {}
         if check_service and not dry_run:
-            # Do not hold the delivery ledger lock across launchd or socket I/O.
-            report = ensure_service(self.notify_socket_path, self.socket_rpc)
+            report = self._check_service()
             health["serviceHealth"] = report
-            if report["state"] != "healthy":
-                with self.ledger.locked():
-                    data = self.ledger.load()
-                    data["serviceRecoveries"] = (data.get("serviceRecoveries", []) + [report])[-100:]
-                    self.ledger.save(data)
-                if report["state"] == "failed":
-                    # Preserve retry budgets until a sweep has a working socket.
-                    return {"ok": False, "dryRun": False, **health,
-                            "checkedDispatches": [], "retriedEvents": []}
+            if report["state"] == "failed":
+                return {"ok": False, "dryRun": False, **health,
+                        "checkedDispatches": [], "retriedEvents": []}
 
         checked_dispatches = []
         retried_events = []

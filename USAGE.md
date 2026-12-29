@@ -59,13 +59,13 @@ The service rejects unknown or mismatched ledger references (`unverified_ledger_
 
 - **Direct delivery to `originSessionId` (when registered by the orchestrator)**:
   - At dispatch time, the trusted orchestrator passes `--origin-session-id "<origin-side-chat-uuid>"` via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (`t3-dispatch`) or `t3-lane-relay register-dispatch`. The UUID is strictly validated and stored in `dispatches[runId].originSessionId` (and copied to `events[dedupKey].dispatchSnapshot.originSessionId`).
-  - When a verified event is sent over `notify-relay.sock`, [`src/service.py`](./src/service.py) looks up `(eventRefId, dedupKey)` in the local `0600` ledger (`MUSE_RELAY_LEDGER`, default `~/.muse-relay/relay-ledger.json`), verifies the non-superseded dispatch linkage, and delivers the fixed 1-line template `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>` **directly to `originSessionId`** (`routing: "origin_session"`).
+  - When a verified event is sent over `notify-relay.sock`, [`src/service.py`](./src/service.py) looks up `(eventRefId, dedupKey)` in the local `0600` ledger (`MUSE_RELAY_LEDGER`, default `~/.muse-relay/relay-ledger.json`), verifies the non-superseded dispatch linkage, and delivers the fixed alert beginning with `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>` **directly to `originSessionId`** (`routing: "origin_session"`).
   - The receiving assistant in that originating side chat then runs `t3-lane-relay show <eventRefId>` to inspect verified artifacts and `PROGRESS.md` without needing a hop through another chat.
 - **Fallback / audit fixed side-chat session**:
   - If `--origin-session-id` was not registered on the dispatch, delivery falls back to the configured fixed UUID side chat (`notifyRelay.sessionId` / `MUSE_RELAY_SESSION_ID`, `routing: "fallback_session"`).
   - `--origin "<chat-reference>"` (default `"main"`) continues to be stored as human-readable metadata in `dispatchSnapshot.originChannel` for `t3-lane-relay show`.
 - **Security invariant (non-negotiable)**:
-  - `notify-relay.sock` strictly accepts **only** `{op, eventRefId, category, dedupKey}`. Any socket payload containing `session_id`, `sessionId`, `originSessionId`, or any other extra field is immediately rejected with `forbidden_fields`.
+  - For `send_verified_event`, `notify-relay.sock` strictly accepts **only** `{op, eventRefId, category, dedupKey}`. Any socket payload containing `session_id`, `sessionId`, `originSessionId`, or any other extra field is immediately rejected with `forbidden_fields`.
   - `lane-notify submit` has no destination/session flags and rejects `--origin-session-id` / `--session-id`.
   - Destination UUIDs come **exclusively** from trusted orchestrator `register-dispatch` entries in the local `0600` ledger (or the local config fallback). Corrupted non-UUID values fail closed (`invalid_origin_session_id`).
 
@@ -181,6 +181,17 @@ Then either start a single-run watcher (`t3-dispatch-watch watch --task-id ... -
 
 #### 4.3 Receiving, inspecting, and acknowledging events
 
+Keep parsing the first line unchanged. The second line identifies the task and the original UTC end time. For example, a delivery at least 600 seconds late reads
+
+```text
+[MUSE-RELAY-EVENT] ref=evt-20261229010000-123456789abc status=完了
+task=phase-2 completedAt=2026-12-29T01:00:00Z 【遅延配達】
+```
+
+The timestamp comes from the verified run. When the CLI omits it, the relay optionally reads only the matching thread/run's `completed_at` from the local T3 run projection (`$T3CODE_HOME/userdata/statev2.sqlite`, default home `~/.t3`, read-only). If unavailable, `observedAt` identifies the first ledger observation and supplies the lower bound for delay. Neither time authorizes delivery. `【検証プローブ】 provider=verify-probe` marks a live check. Neither a probe nor a recovery requires task review.
+
+After a successful watchdog repair, the fixed chat receives one `[MUSE-RELAY-RECOVERY]` with `reason` (unloaded or socket_unresponsive), `actions` and `recoveredAt`. Overlapping checks serialize. The socket accepts only `op=send_recovery` and a pending ledger `recoveryId` for this operation. Disconnected notices stay pending until another sweep. An ambiguous send stays `send_unknown` without automatic replay. Inspect `serviceRecoveries[].notice` for delivery status.
+
 When `[MUSE-RELAY-EVENT] ref=evt-... status=<完了|停止|失敗>` arrives in the originating side chat (or the fixed fallback side chat if `originSessionId` was unset):
 
 ```bash
@@ -219,10 +230,10 @@ t3-lane-relay reconcile
 
 ### 5. Role of Side-Chat Routing & the Fallback/Audit Session
 
-- **Direct per-dispatch side-chat routing (`originSessionId`)**: When the orchestrator registers `--origin-session-id <uuid>`, `MuseRelayService` resolves that trusted UUID from the local `0600` ledger and delivers the 1-line alert directly to the originating side chat (`routing: "origin_session"`).
+- **Direct per-dispatch side-chat routing (`originSessionId`)**: When the orchestrator registers `--origin-session-id <uuid>`, `MuseRelayService` resolves that trusted UUID from the local `0600` ledger and delivers the alert directly to the originating side chat (`routing: "origin_session"`).
 - **Fixed fallback & audit UUID (`notifyRelay.sessionId`)**: Muse VM enforces UUID format (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) for side-chat `session_id` (non-UUID slugs fail permanently with HTTP 400 `invalid_params: invalid session_id`). On first install/setup, `muse-relay` auto-generates a UUIDv4 and persists it to `~/.muse-relay/config.json` (`notifyRelay.sessionId`), or accepts a user-chosen UUID via `muse-relay setup --notify-session <uuid>`. Dispatches without `originSessionId` (including registered `verify --live` probes) deliver to this fallback session (`routing: "fallback_session"`).
 - **Fail-closed safety**: If neither a valid ledger `originSessionId` nor a valid fallback `notifyRelay.sessionId` is available (or if a ledger `originSessionId` is corrupted/non-UUID), `MuseRelayService` refuses the send (`blocked_no_session_id` / `invalid_origin_session_id`) rather than falling back to the main chat.
-- **Trigger-only 1-line body**: Both direct and fallback deliveries send only `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>`. Full details (`workDir`, `progressPath`, `artifactVerification`, `originChannel`, `originSessionId`) remain in the local ledger and are fetched via `t3-lane-relay show <eventRefId>`.
+- **Local evidence**. Full details (`workDir`, `progressPath`, `artifactVerification`, `originChannel`, `originSessionId`) remain in the local ledger and are fetched via `t3-lane-relay show <eventRefId>`.
 
 ---
 
@@ -320,13 +331,13 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 
 - **台帳登録済み `originSessionId` への直接配達（発注側のみが登録可能）**：
   - 発注時に [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh)（`t3-dispatch`）または `t3-lane-relay register-dispatch` で `--origin-session-id "<発注元サイドチャットのUUID>"` を指定すると、UUID 形式を検証したうえで台帳 `dispatches[runId].originSessionId`（およびイベントの `dispatchSnapshot.originSessionId`）へ記録されます。
-  - 検証済みイベントの送信時、[`src/service.py`](./src/service.py) はローカル `0600` 台帳（`MUSE_RELAY_LEDGER`、既定 `~/.muse-relay/relay-ledger.json`）から `(eventRefId, dedupKey)` に対応する有効（非 `superseded`）dispatch の `originSessionId` を参照し、従来の 1 行定型文 `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>` を **発注元のサイドチャットへ直接配達**します（`routing: "origin_session"`）。
+  - 検証済みイベントの送信時、[`src/service.py`](./src/service.py) はローカル `0600` 台帳（`MUSE_RELAY_LEDGER`、既定 `~/.muse-relay/relay-ledger.json`）から `(eventRefId, dedupKey)` に対応する有効（非 `superseded`）dispatch の `originSessionId` を参照し、従来の先頭行 `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>` を維持して **発注元のサイドチャットへ直接配達**します（`routing: "origin_session"`）。
   - 通知を直接受けたそのサイドチャット側のアシスタントが `t3-lane-relay show <eventRefId>` で詳細を引き、そのまま同じチャットで検収・報告できます（固定セッション経由の転送は不要）。
 - **登録済みイベントのフォールバック兼監査セッション**：
   - 発注元 UUID がない旧登録やライブ検証では、照合後に固定 UUID サイドチャット（`routing: "fallback_session"`）へ配達します。
   - `--origin "<元の依頼先チャット名>"`（省略時 `"main"`）も引き続き人間向けメタデータとして `dispatchSnapshot.originChannel` に保存されます。
 - **セキュリティ不変条件**：
-  - `notify-relay.sock` は引き続き `op`・`eventRefId`・`category`・`dedupKey` の 4 キーのみを受理し、ペイロードに `session_id`・`sessionId`・`originSessionId` 等の余剰キーが含まれる場合は `forbidden_fields` で即座に拒否します。
+  - `notify-relay.sock` の `send_verified_event` は引き続き `op`・`eventRefId`・`category`・`dedupKey` の 4 キーのみを受理し、ペイロードに `session_id`・`sessionId`・`originSessionId` 等の余剰キーが含まれる場合は `forbidden_fields` で即座に拒否します。
   - レーン向け CLI `lane-notify submit` にもセッション指定引数は存在せず、`--origin-session-id` / `--session-id` は拒否されます。
   - 配達先 UUID は **発注側 `register-dispatch` がローカル `0600` 台帳へ登録した値（またはローカル設定の固定フォールバック値）のみ** を使用し、不正・破損した非 UUID 値は fail-closed（`invalid_origin_session_id`）で遮断します。
 
@@ -442,6 +453,17 @@ t3-lane-relay register-dispatch \
 
 #### 4.3 通知受信・照会・検収記録
 
+受信側は従来どおり先頭行を解析できます。2行目にタスクIDと元の終了時刻（UTC）を表示します。終了から600秒以上経過した通知の例です。
+
+```text
+[MUSE-RELAY-EVENT] ref=evt-20261229010000-123456789abc status=完了
+task=phase-2 completedAt=2026-12-29T01:00:00Z 【遅延配達】
+```
+
+CLI が終了時刻を返さない場合、ローカル T3 の `$T3CODE_HOME/userdata/statev2.sqlite`（既定のホームは `~/.t3`）からスレッドIDと実行IDが一致する `completed_at` だけを読み取り専用で参照します。取得できなければ台帳での初回確認時刻を `observedAt` として示し、そこからの経過時間で遅延を判定します。時刻は配達可否の判定には使いません。`【検証プローブ】 provider=verify-probe` は疎通確認です。プローブと復旧通知は検収不要です。
+
+自動復旧に成功すると固定セッションに `[MUSE-RELAY-RECOVERY]` が1件届きます。`reason` は未ロード（unloaded）または無応答（socket_unresponsive）、`actions` は復旧手段、`recoveredAt` は復旧時刻です。同時巡回の復旧処理は直列化します。復旧用ソケット要求は `op=send_recovery` と台帳で送信待ちの `recoveryId` だけを受け付けます。未接続なら次回巡回へ持ち越し、送信結果不明（`send_unknown`）なら自動再送しません。配達状態は `serviceRecoveries[].notice` で確認できます。
+
 発注元サイドチャット（`originSessionId` 未登録時は固定フォールバックセッション）に `[MUSE-RELAY-EVENT] ref=evt-... status=<完了|停止|失敗>` が届いたら、参照 ID で証跡を照会して検収します。
 
 ```bash
@@ -480,10 +502,10 @@ t3-lane-relay reconcile
 
 ### 5. サイドチャット直接配達と固定フォールバックセッションの役割
 
-- **発注元サイドチャットへの直接配達（`originSessionId`）**：発注側が `--origin-session-id <uuid>` を台帳へ登録した場合、`MuseRelayService` がローカル `0600` 台帳からその UUID を引き、1 行定型通知を発注元サイドチャットへ直接届けます（`routing: "origin_session"`）。
+- **発注元サイドチャットへの直接配達（`originSessionId`）**：発注側が `--origin-session-id <uuid>` を台帳へ登録した場合、`MuseRelayService` がローカル `0600` 台帳からその UUID を引き、定型通知を発注元サイドチャットへ直接届けます（`routing: "origin_session"`）。
 - **固定フォールバック兼監査セッション（`notifyRelay.sessionId`）**：Muse VM はサイドチャット `session_id` に UUID 形式（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）を要求し、非 UUID スラッグは HTTP 400（`invalid_params: invalid session_id`）で恒久拒否されます。初回インストール／セットアップ時に UUIDv4 が自動生成され `~/.muse-relay/config.json` の `notifyRelay.sessionId` へ保存されます（明示指定する場合は `muse-relay setup --notify-session <uuid>`）。`originSessionId` 未登録の発注や登録済みの `verify --live` はここへフォールバック配達されます（`routing: "fallback_session"`）。
 - **Fail-Closed 保護**：有効な台帳 `originSessionId` も固定 `notifyRelay.sessionId` も得られない場合（または台帳内 `originSessionId` が非 UUID 破損している場合）、`MuseRelayService` はメインチャットへフォールバックせず、`blocked_no_session_id`／`invalid_origin_session_id` として送信を遮断します。
-- **1 行定型トリガーの維持**：直接配達・フォールバック配達のいずれでも送信本文は `[MUSE-RELAY-EVENT] ref=<eventRefId> status=<完了|停止|失敗>` の 1 行のみです。成果物パス・ハッシュ・`originChannel`・`originSessionId` はローカル台帳に留め、受信側が `t3-lane-relay show <eventRefId>` で参照します。
+- **証跡の参照**　成果物パス・ハッシュ・`originChannel`・`originSessionId` はローカル台帳に留め、受信側が `t3-lane-relay show <eventRefId>` で参照します。
 
 ---
 

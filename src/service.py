@@ -10,7 +10,7 @@ official `musegadget` SDK:
 - Blocks ALL remote shell/file execution commands (`system.run`, `file.read`, `file.write`),
   exposing only read-only `device.health`.
 - Exposes ONLY a single 0600 restricted notification relay Unix socket (`notify-relay.sock`)
-  accepting ONLY `status`, `relay_status`, and `send_verified_event` (verified eventRefId +
+  accepting ONLY `status`, `relay_status`, ledger-backed `send_recovery`, and `send_verified_event` (verified eventRefId +
   category 完了/停止/失敗). Arbitrary message bodies, arbitrary `session_id` overrides,
   `subscribe_chat`, `wait`, and `device` hints are strictly rejected.
 - Delivers verified events to the dispatch's trusted `originSessionId` (registered in the local
@@ -29,7 +29,11 @@ import re
 import signal
 import stat
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+from notify_relay import RelayLedger, local_run_completion, parse_iso_ts, _ID_RE
 
 from musegadget import __version__, config, error_report, identity, reaper
 from musegadget.executor import Account, COMMAND_SPECS, Executor
@@ -144,13 +148,33 @@ def read_sdk_token_from_fd(fd: int | None) -> tuple[str | None, str, str | None]
     return None, "unset", helper_problem
 
 
-def format_fixed_notify_template(event_ref_id: str, category: str) -> str:
+DELAY_SECONDS = 600
+
+
+def format_fixed_notify_template(event_ref_id: str, category: str, event: dict, now: float) -> str:
     """Strictly construct the fixed relay message template with zero arbitrary user text."""
     if not _EVENT_REF_RE.fullmatch(event_ref_id):
         raise ValueError("invalid eventRefId format")
     if category not in _ALLOWED_NOTIFY_CATEGORIES:
         raise ValueError("invalid category (must be 完了, 停止, or 失敗)")
-    return f"[MUSE-RELAY-EVENT] ref={event_ref_id} status={category}"
+    snap = event["dispatchSnapshot"]
+    task = snap["taskId"]
+    if not _ID_RE.fullmatch(task):
+        raise ValueError("invalid taskId")
+    verification = event.get("t3Verification", {})
+    stamp = parse_iso_ts(verification.get("completedAt"))
+    label = "completedAt"
+    if stamp is None:
+        stamp = parse_iso_ts(event.get("createdAt"))
+        label = "observedAt"
+    when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if stamp is not None else "unknown"
+    detail = f"task={task} {label}={when}"
+    if stamp is not None and now - stamp >= DELAY_SECONDS:
+        detail += " 【遅延配達】"
+    if (snap.get("assignedProvider") == "verify-probe" or verification.get("providerInstanceId") == "verify-probe"
+            or (snap.get("originChannel") == "verify-live" and snap.get("assignedModel") == "verify-probe")):
+        detail += " 【検証プローブ】 provider=verify-probe"
+    return f"[MUSE-RELAY-EVENT] ref={event_ref_id} status={category}\n{detail}"
 
 
 def _extract_muse_error(ack: object) -> str:
@@ -340,9 +364,9 @@ class MuseRelayService(Service):
 
     def _resolve_target_session(
         self, event_ref_id: str, dedup_key: str, category: str
-    ) -> tuple[str | None, str, str | None]:
+    ) -> tuple[str | None, str, str | None, dict | None]:
         """Only a matched, current dispatch may use either destination."""
-        blocked = (None, "blocked", "unverified_ledger_event")
+        blocked = (None, "blocked", "unverified_ledger_event", None)
         if not self.ledger_path:
             return blocked
         try:
@@ -370,11 +394,42 @@ class MuseRelayService(Service):
         origin = dispatch.get("originSessionId")
         if origin:
             if isinstance(origin, str) and _SESSION_ID_RE.fullmatch(origin):
-                return origin, "origin_session", None
-            return None, "origin_session", "invalid_origin_session_id"
+                return origin, "origin_session", None, ev
+            return None, "origin_session", "invalid_origin_session_id", None
         if self.notify_session_id:
-            return self.notify_session_id, "fallback_session", None
-        return None, "fallback_session", self.notify_session_problem or "notify_session_id_not_configured"
+            return self.notify_session_id, "fallback_session", None, ev
+        return None, "fallback_session", self.notify_session_problem or "notify_session_id_not_configured", None
+
+    def _recovery_notice(self, ref: str, outcome: str | None = None) -> str | None:
+        """Claim before sending. A lost ACK must never trigger a duplicate."""
+        if not self.ledger_path:
+            return None
+        st = os.lstat(self.ledger_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+            return None
+        ledger = RelayLedger(self.ledger_path)
+        with ledger.locked():
+            data = ledger.load()
+            for record in data.get("serviceRecoveries", []):
+                if record.get("recoveryId") != ref or record.get("state") != "recovered":
+                    continue
+                if outcome is not None:
+                    if record.get("notice") == "send_unknown":
+                        record["notice"] = outcome
+                        ledger.save(data)
+                    return None
+                if record.get("notice") != "pending":
+                    return None
+                reason, actions, at = record["reason"], record["actions"], record["recoveredAt"]
+                if (reason not in ("unloaded", "socket_unresponsive")
+                        or actions not in (["bootstrap"], ["kickstart"], ["bootstrap", "kickstart"])
+                        or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", at)):
+                    return None
+                record["notice"] = "send_unknown"
+                ledger.save(data)
+                return (f"[MUSE-RELAY-RECOVERY] 自動復旧 reason={reason} "
+                        f"actions={','.join(actions)} recoveredAt={at}")
+        return None
 
     async def _dispatch_notify_request(self, request: object) -> dict:
         if not isinstance(request, dict):
@@ -387,12 +442,32 @@ class MuseRelayService(Service):
         if op == "relay_status":
             return {"ok": True, "relay": self._status_payload()}
 
+        if op == "send_recovery":
+            ref = request.get("recoveryId")
+            if (set(request) != {"op", "recoveryId"} or not isinstance(ref, str)
+                    or not re.fullmatch("[0-9a-f]{24}", ref) or not self.notify_session_id):
+                return {"ok": False, "error": "invalid_recovery_request"}
+            # The local socket usually starts before the outbound Muse link.
+            for _ in range(16):
+                if self._routable():
+                    break
+                await asyncio.sleep(0.5)
+            if not self._routable():
+                return {"ok": False, "deliveryState": "pending"}
+            body = self._recovery_notice(ref)
+            if not body:
+                return {"ok": False, "error": "unverified_recovery"}
+            reply = await self._send_fixed(ref, "復旧", self.notify_session_id, "fixed_session", body)
+            state = reply["deliveryState"]
+            self._recovery_notice(ref, "pending" if state in ("not_connected", "queue_full") else state)
+            return reply
+
         if op != "send_verified_event":
             self._notify_rejected_count += 1
             return {
                 "ok": False,
                 "error": "operation_not_allowed_on_notify_relay",
-                "allowedOps": ["status", "relay_status", "send_verified_event"],
+                "allowedOps": ["status", "relay_status", "send_verified_event", "send_recovery"],
             }
 
         extra_keys = sorted(set(request.keys()) - _ALLOWED_NOTIFY_REQUEST_KEYS)
@@ -417,7 +492,7 @@ class MuseRelayService(Service):
             self._notify_rejected_count += 1
             return {"ok": False, "error": "invalid_dedup_key"}
 
-        target_session_id, routing, resolve_err = self._resolve_target_session(
+        target_session_id, routing, resolve_err, event = self._resolve_target_session(
             event_ref_id, dedup_key, category
         )
         if not target_session_id:
@@ -432,14 +507,23 @@ class MuseRelayService(Service):
                 "error": resolve_err or "notify_session_id_not_configured",
             }
 
+        # Older queued events predate the completedAt field.
+        verification = event.get("t3Verification", {})
+        if "completedAt" not in verification:
+            snap = event["dispatchSnapshot"]
+            verification["completedAt"] = await asyncio.to_thread(
+                local_run_completion, snap["threadId"], snap["runId"]
+            )
+        body = format_fixed_notify_template(event_ref_id, category, event, time.time())
+        return await self._send_fixed(event_ref_id, category, target_session_id, routing, body)
+
+    async def _send_fixed(self, event_ref_id, category, target_session_id, routing, fixed_body):
         if self._notify_inflight >= NOTIFY_MAX_QUEUE_INFLIGHT:
             return {
                 "ok": False,
                 "deliveryState": "queue_full",
                 "error": "notify relay queue full",
             }
-
-        fixed_body = format_fixed_notify_template(event_ref_id, category)
 
         self._notify_inflight += 1
         try:

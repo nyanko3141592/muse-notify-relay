@@ -21,7 +21,7 @@ T3 Code などのコーディングエージェント実行レーン（Codex / C
 </p>
 
 - **clone してすぐ使える同梱構成**：レーン用スキル（`skills/lane-completion-notify`）、発注・待機ラッパー、macOS Keychain ヘルパー、CoreBluetooth ペアリング補助、LaunchAgent 導入スクリプト、設定・環境変数サンプルをすべて同梱しています。利用者が別途用意するのは **Muse Gadget SDK トークンの発行** と **初回 BLE ペアリング** だけです。
-- **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物を独立照合し、**T3 スレッドの真の終端状態**（`completed` / `failed` / `errored` / `cancelled` / `interrupted` / `stopped`。`running`・`waiting` 等の非終端状態では発火せず保留）に達したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` の 1 行定型文で**発注時に台帳登録した発注元サイドチャット（`originSessionId`）へ直接配達**します（未登録時は設定済みの固定 UUID サイドチャットへフォールバック）。
+- **独立照合＆定型通知のみ**：実行レーンには SDK トークンも自由文送信手段も渡しません。`t3 thread show --json` と `PROGRESS.md`／成果物を独立照合し、**T3 スレッドの真の終端状態**（`completed` / `failed` / `errored` / `cancelled` / `interrupted` / `stopped`。`running`・`waiting` 等の非終端状態では発火せず保留）に達したイベントだけを、`[MUSE-RELAY-EVENT] ref=<id> status=<完了|停止|失敗>` を先頭行とする定型文で**発注時に台帳登録した発注元サイドチャット（`originSessionId`）へ直接配達**します（未登録時は設定済みの固定 UUID サイドチャットへフォールバック）。
 - **BLE は初回登録のみ、通常は WSS で Muse VM へ直結**：初回ペアリング（`MG-mac`／`macOS-Network`）が終わると BLE 待受は終了し、以降は Mac 上の常駐サービスがインターネット経由（WSS 上の Noise 接続）で Muse VM へ直接接続します。実機での初回 BLE ペアリング・外向き WSS 接続・直接配達／フォールバック配達は実証済みです（※外出先携帯回線・画面ロック中のプッシュ通知および長時間放置後の再接続は「[検証状況・未検証事項](#検証状況未検証事項)」を参照）。
 
 ---
@@ -187,6 +187,17 @@ lane-notify submit \
 
 ### 3. 受信側（Muse アシスタント）：検証済み証跡の照会と検収
 
+受信側は従来どおり先頭行を解析できます。2行目にタスクIDと元の終了時刻（UTC）を表示します。終了から600秒以上経過した通知の例です。
+
+```text
+[MUSE-RELAY-EVENT] ref=evt-20261229010000-123456789abc status=完了
+task=phase-2 completedAt=2026-12-29T01:00:00Z 【遅延配達】
+```
+
+CLI が終了時刻を返さない場合、ローカル T3 の `$T3CODE_HOME/userdata/statev2.sqlite`（既定のホームは `~/.t3`）からスレッドIDと実行IDが一致する `completed_at` だけを読み取り専用で参照します。取得できなければ台帳での初回確認時刻を `observedAt` として示し、そこからの経過時間で遅延を判定します。時刻は配達可否の判定には使いません。`【検証プローブ】 provider=verify-probe` は疎通確認です。プローブと復旧通知は検収不要です。
+
+自動復旧に成功すると固定セッションに `[MUSE-RELAY-RECOVERY]` が1件届きます。`reason` は未ロード（unloaded）または無応答（socket_unresponsive）、`actions` は復旧手段、`recoveredAt` は復旧時刻です。同時巡回の復旧処理は直列化します。復旧用ソケット要求は `op=send_recovery` と台帳で送信待ちの `recoveryId` だけを受け付けます。未接続なら次回巡回へ持ち越し、送信結果不明（`send_unknown`）なら自動再送しません。配達状態は `serviceRecoveries[].notice` で確認できます。
+
 発注元サイドチャット（`originSessionId` 未登録時は固定フォールバックセッション）に `[MUSE-RELAY-EVENT] ref=evt-... status=完了` が届いたら、参照 ID で証跡を確認し検収を記録します。
 
 ```bash
@@ -249,7 +260,7 @@ t3-lane-relay reconcile --dry-run
 
 - **キーの Keychain 集中管理・レーン非配布**：SDK トークンは署名済み `MuseRelayKeychainHelper.app` が自己専用 `SecAccess` ACL 付きで macOS Keychain に保管し、サービス起動時のみ匿名パイプ FD（`--sdk-token-fd`）で渡して環境変数を消去します。値を取り出すコマンド（`get` / `dump` / `export`）は実装しておらず、実行レーン（`lane-notify` やスキル）には一切の認証情報を渡しません。
 - **旧平文トークンの安全移行**：万一 `stateDir/sdk_token` が残っている場合は、Keychain への書き込みと `SecItemCopyMatching` による読戻し一致を確認した後にのみ旧ファイルを削除します。
-- **任意本文・任意宛先の遮断**：`notify-relay.sock`（`0600`）は `send_verified_event`（`eventRefId`・`category`・`dedupKey` の厳格バリデーション）と状態照会のみを受け付けます。任意メッセージ本文、ペイロードでの `session_id`／`originSessionId` 上書き、`subscribe_chat` などは拒否し、配達先はローカル `0600` 台帳の発注側登録値（または設定の固定フォールバック）のみを使用します。宛先未設定時は fail-closed で遮断します。
+- **任意本文・任意宛先の遮断**：`notify-relay.sock`（`0600`）は `send_verified_event`（`eventRefId`・`category`・`dedupKey` の厳格バリデーション）・台帳に基づく `send_recovery`・状態照会のみを受け付けます。任意メッセージ本文、ペイロードでの `session_id`／`originSessionId` 上書き、`subscribe_chat` などは拒否し、配達先はローカル `0600` 台帳の発注側登録値（または設定の固定フォールバック）のみを使用します。宛先未設定時は fail-closed で遮断します。
 - **リモート実行コマンドの全遮断**：`HealthOnlyExecutor` により、Muse Gadget SDK 側の `system.run` / `file.read` / `file.write` をすべて無効化し、読み取り専用の `device.health` のみを公開します。
 - **同一 OS ユーザー実行時の制約**：通常運用（`LaunchAgent`）はログインユーザー権限で動作するため、同一 UID 上で自由なシェルを持つ他プロセスから POSIX 権限（`0600`/`0700`）だけで `~/.muse-relay/state/pairing.json` 等への直接アクセスを完全に遮断することは OS 仕様上できません。厳格なプロセス隔離が必要な場合は、専用サービスアカウントと `/Library/LaunchDaemons/` へ分離し、`notify-relay.sock` のみ限定グループ権限（`0660`）で公開してください。
 
