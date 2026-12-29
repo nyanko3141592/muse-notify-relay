@@ -29,6 +29,7 @@ if str(SRC_DIR) not in sys.path:
 
 from notify_relay import (  # noqa: E402
     NotifyRelayController,
+    _ID_RE,
     default_t3_show_runner,
     origin_error,
     resolve_relay_config,
@@ -56,8 +57,7 @@ def _resolve_prompt(prompt: str | None, prompt_file: str | None) -> str:
 def _run_t3_dispatch(cmd: list[str]) -> dict[str, Any]:
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(f"t3 dispatch failed: {err}")
+        raise RuntimeError(f"t3 dispatch failed: exit {proc.returncode}")
     parsed = json.loads(proc.stdout)
     if not isinstance(parsed, dict):
         raise ValueError("unexpected non-object output from t3 dispatch")
@@ -272,6 +272,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     task_id = args.task_id.strip() or _auto_task_id()
+    for label, value in (("taskId", task_id), ("revision", args.revision),
+                         ("threadId", getattr(args, "thread_id", "start"))):
+        if not _ID_RE.fullmatch(value):
+            print(json.dumps({"ok": False, "error": f"invalid_{label}"}))
+            return 1
+    try:
+        with ctrl.ledger.locked():
+            ctrl.ledger.load()
+    except (OSError, ValueError):
+        print(json.dumps({"ok": False, "error": "ledger_unavailable"}))
+        return 1
     t3 = resolve_t3_bin()
     if args.cmd == "start":
         work_dir = str(Path(args.project).expanduser().resolve())
@@ -293,10 +304,16 @@ def main(argv: list[str] | None = None) -> int:
         # `t3 thread send` does not take --provider/--model; those are kept as expected ledger metadata.
         cmd = [t3, "thread", "send", args.thread_id, prompt_text, "--json"]
 
+    # A watcher must not adopt a newly sent run before explicit registration.
+    with ctrl.ledger.locked(purpose="dispatch"):
+        return dispatch_and_register(ctrl, args, cmd, task_id, origin_session_id, work_dir)
+
+
+def dispatch_and_register(ctrl, args, cmd, task_id, origin_session_id, work_dir):
     try:
         dispatched = _run_t3_dispatch(cmd)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": "t3_dispatch_failed", "reason": type(exc).__name__}))
         return 1
 
     thread_id = str(dispatched.get("threadId") or getattr(args, "thread_id", "") or "")
@@ -304,10 +321,14 @@ def main(argv: list[str] | None = None) -> int:
     provider = args.provider or str(dispatched.get("providerInstanceId") or "")
     model = args.model or str(dispatched.get("model") or "")
 
-    if thread_id and (not run_id or not provider or not model):
+    if args.cmd == "send" and thread_id != args.thread_id:
+        print(json.dumps({"ok": False, "error": "t3_thread_id_mismatch"}))
+        return 1
+    if thread_id and run_id and (not provider or not model):
         try:
             shown = default_t3_show_runner(thread_id)
-            run_id = run_id or str(shown.get("latestRunId") or "")
+            if shown.get("threadId") != thread_id or shown.get("latestRunId") != run_id:
+                shown = {}
             provider = provider or str(shown.get("providerInstanceId") or "")
             model = model or str(shown.get("model") or "")
         except Exception:
@@ -316,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     if not thread_id or not run_id:
         print(
             json.dumps(
-                {"ok": False, "error": "missing_thread_or_run_id_from_t3_dispatch", "raw": dispatched},
+                {"ok": False, "error": "missing_thread_or_run_id_from_t3_dispatch"},
                 ensure_ascii=False,
             )
         )

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -12,15 +12,28 @@ decision-api list
 decision-api show <id>`;
 const directory = join(homedir(), '.decision-api', 'history');
 const recordName = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/;
-const read = name => JSON.parse(readFileSync(join(directory, name), 'utf8'));
+function read(name) {
+  const record = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+  if (record?.id + '.json' !== name || typeof record.createdAt !== 'string' ||
+      !Array.isArray(record.todos) || !record.todos.length || typeof record.request !== 'string' ||
+      !['gemini', 'template'].includes(record.source)) throw new Error('Invalid history');
+  return record;
+}
 
 function run(args) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (args[0] === 'list' && args.length === 1) {
     return readdirSync(directory).filter(name => recordName.test(name)).map(name => {
-      const { id, createdAt, request, source, todos } = read(name);
+      let record;
+      try {
+        record = read(name);
+      } catch {
+        console.error('Unreadable decision history entry: ' + name);
+        return null;
+      }
+      const { id, createdAt, request, source, todos } = record;
       return { id, createdAt, request, source, count: todos.length };
-    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }).filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   if (args[0] === 'show' && args.length === 2 && recordName.test(args[1] + '.json')) {
     return read(args[1] + '.json');
@@ -37,8 +50,15 @@ function run(args) {
   const id = randomUUID();
   const record = { id, createdAt: new Date().toISOString(), ...input, ...generate(input) };
   const path = join(directory, id + '.json');
-  writeFileSync(path + '.tmp', JSON.stringify(record) + '\n', { flag: 'wx', mode: 0o600 });
-  renameSync(path + '.tmp', path);
+  try {
+    writeFileSync(path + '.tmp', JSON.stringify(record) + '\n', { flag: 'wx', mode: 0o600 });
+    renameSync(path + '.tmp', path);
+  } catch (error) {
+    if (error.code !== 'EEXIST') {
+      try { unlinkSync(path + '.tmp'); } catch { /* Preserve the original failure. */ }
+    }
+    throw error;
+  }
   return record;
 }
 

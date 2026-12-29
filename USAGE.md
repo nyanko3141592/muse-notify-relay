@@ -34,9 +34,9 @@ Understanding the exact boundaries of the current implementation prevents missed
   - `t3-lane-relay reconcile` iterates **only** over non-superseded `dispatches` and eligible retryable `events` already recorded in `relay-ledger.json`. It does **not** scan `t3 thread list` to discover threads launched outside the relay.
   - **Consequence**: T3 threads started *before* this relay was deployed — or launched directly via plain `t3 thread start` / MCP `t3_thread_launch` without [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (`t3-dispatch`) or `t3-lane-relay register-dispatch` — **will NOT produce notifications automatically** (neither via `reconcile` nor via `lane-notify submit`) unless the orchestrator explicitly registers them with `t3-lane-relay register-dispatch`. Therefore, **orchestrators must always dispatch new/follow-up runs through `scripts/t3-dispatch.sh` (or `~/.local/bin/t3-dispatch`)**.
 - **For ledger-registered dispatches, is `lane-notify submit` strictly mandatory?**
-  - **Not strictly required to fire a notification**, because `scripts/t3-dispatch.sh` (`t3-dispatch-watch`) atomically registers `run_id`, `--origin`, `--progress`, and repeatable `--artifact` paths and spawns a detached per-run watcher (`t3-dispatch-watch watch`, default lifetime `watchMaxSec = 14400` s / 4 hours) that monitors `t3 thread show --json` until a terminal status is reached; the periodic `reconcile` LaunchAgent (`local.muse-notify-relay.reconcile`) also sweeps registered dispatches every 10 minutes.
+  - **Not strictly required to fire a notification**, because `scripts/t3-dispatch.sh` (`t3-dispatch-watch`) registers `run_id`, `--origin`, `--progress`, and repeatable `--artifact` paths and spawns a detached per-run watcher (`t3-dispatch-watch watch`, default lifetime `watchMaxSec = 14400` s / 4 hours) that monitors `t3 thread show --json` until a terminal status is reached; the periodic `reconcile` LaunchAgent (`local.muse-notify-relay.reconcile`) also sweeps registered dispatches every 10 minutes.
   - **However, `PROGRESS.md` finalization and/or updating the declared `--artifact` files are required for `完了` (`completed`) verification**:
-    - T3 must report `completed`. Registered evidence must be fresh. An existing candidate-only artifact inside the workspace also qualifies. Missing evidence yields `completed_missing_evidence` (`証拠未確認`).
+    - T3 must report `completed`. Registered evidence must be fresh. Candidate-only artifacts inside the workspace must also be fresh. Missing evidence yields `completed_missing_evidence` (`証拠未確認`).
     - Calling `lane-notify submit` additionally records lane-declared `--progress` and `--artifact` paths under `candidates[run_id]` in the ledger. Even when called while the lane's own T3 run is still active (returning `deferred_still_running`), those declared paths are preserved and reused when the watcher or periodic `reconcile` verifies the finished run.
 - **T3 status classification (terminal vs. non-terminal)**:
   - Events are created and sent **only** when `t3 thread show --json` reports a **true terminal status**:
@@ -49,7 +49,7 @@ Understanding the exact boundaries of the current implementation prevents missed
   - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh) (also invoked by `scripts/install-launchd.sh`) installs a GUI-session LaunchAgent (`local.muse-notify-relay.reconcile`) that runs [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh) (`t3-lane-relay reconcile --ensure-service`) every **600 seconds (10 minutes)** and appends timestamped JSON records to `~/.muse-relay/logs/reconcile.log` (stderr: `reconcile.err.log`).
   - The periodic job runs `t3-lane-relay reconcile --ensure-service`. `KeepAlive=true` restarts a loaded service after exit. The sweep checks the GUI job and socket `status` before delivery. It uses `bootstrap` for an unloaded job and `kickstart -k` for a persistently unresponsive socket. Check `serviceHealth.state` in `~/.muse-relay/logs/reconcile.log` and `serviceRecoveries` in the ledger (last 100 recoveries or failures).
   - Only a responsive, loaded service counts as `healthy` or `recovered`. A `failed` sweep exits nonzero before consuming retries. Plain manual `reconcile` skips service control. `--dry-run` never restarts anything. Recovery requires a logged-in GUI session and the periodic job. Stop that job first for planned downtime. Run `npm run install:service` after upgrading to refresh both plists.
-  - `reconcile` skips dispatches that already have a final non-downgraded `sent_acked` event, and only retries events in `pending_send` or `retry_waiting` with `attempts < maxRetryAttempts` (default `3`). Events in `pending_watchdog_recovery` (retry cap reached), `send_unknown` (timeout / ambiguous ack), `rejected_permanent` (permanent 4xx), or `blocked_no_session_id` are **never auto-resent**; inspect them with `t3-lane-relay list-pending`.
+  - `reconcile` skips T3 queries for runs with a final non-downgraded event, and only retries events in `pending_send` or `retry_waiting` with `attempts < maxRetryAttempts` (default `3`). Events in `pending_watchdog_recovery` (retry cap reached), `send_unknown` (timeout / ambiguous ack), `rejected_permanent` (permanent 4xx), or `blocked_no_session_id` are **never auto-resent**; inspect them with `t3-lane-relay list-pending`.
 
 The watcher and `reconcile` can follow a higher T3 run ordinal on the same open thread. They check the assigned provider and model, keep the original dispatch time, evidence requirements and destination, and mark the old run superseded. A separate registered run or a terminal event prevents automatic takeover. A lane claim cannot advance the ledger. Use `t3-lane-relay show <eventRefId>` to inspect `dispatchSnapshot.threadId`, `runId`, `continuedFrom` and `originChannel`.
 
@@ -131,7 +131,7 @@ decision-api list
 decision-api show "$id"
 ```
 
-Supply nonempty strings for `request` (original summary) and `decision` (Shiro's plan). Both go to Gemini via `~/.local/bin/gemini-api`. Use a logged-in GUI session for Keychain access on the mini. Keep secrets out of inputs. History is plaintext under `~/.decision-api/history/` (directory 0700, files 0600). Listing and lookup are local.
+Supply nonempty strings for `request` (original summary) and `decision` (Shiro's plan). Both go to Gemini via `~/.local/bin/gemini-api`. Use a logged-in GUI session for Keychain access on the mini. Keep secrets out of inputs. History is plaintext under `~/.decision-api/history/` (directory 0700, files 0600). Listing and lookup are local. `list` warns on unreadable entries and displays the remaining records. `show` fails for a damaged entry.
 
 Check `source` before dispatch. A missing CLI, authentication error, 60-second timeout, provider failure or invalid response returns `source: "template"` and `fallbackReason` with exit code 0. Each nonblank plan line becomes one todo. Refine generic criteria before dispatch. Invalid input or failed storage exits nonzero.
 
@@ -172,7 +172,14 @@ t3-dispatch send \
 
 Use the requester chat UUID for `--origin-session-id`. For scheduled work, save that UUID when scheduling or pass `--origin-from-run-id "<requester-run-id>"` to inherit it from one exact ledger record. Never infer it from a project or the latest chat. The wrapper rejects missing, invalid and fixed fallback UUIDs before T3 starts. Manual `register-dispatch` requires the requester UUID. The synthetic `verify-live` probe uses only `fallback_session`.
 
-Register external evidence with absolute `--progress` or `--artifact` paths. Only the registered canonical files qualify, never neighboring files or redirected links. External evidence must be updated between dispatch and T3 completion (one second tolerance, upper bound when available). A completed run without evidence reports `証拠未確認` (awaiting evidence), remains eligible for reconciliation and does not count as verified completion. Restart the relay service after upgrading to accept the new status.
+Register external evidence with absolute `--progress` or `--artifact` paths. Only the registered canonical files qualify, never neighboring files or redirected links. External evidence must be updated between dispatch and T3 completion (one second tolerance, upper bound when available). A completed run without evidence reports `証拠未確認` (awaiting evidence), remains eligible for reconciliation and does not count as verified completion. Restart the relay service after upgrading.
+
+**Dispatch and recovery safeguards**
+
+- New assignments require a requester UUID. Only live probes and legacy records without a requester use the fixed fallback. A duplicate run ID or older ordinal cannot replace an assignment. Missing or inconsistent T3 identities defer verification.
+- Relative evidence paths start in the work directory. The registered journal takes precedence over a submitted path. Workspace files, including candidate artifacts, must meet the same time window as external evidence. When evidence arrives, an unsent warning becomes `superseded_evidence`. A verified completion stays final.
+- The service claims each send before contacting Muse. A lost ACK requires a history check. A missing socket, offline connection or full queue increments `deferrals` without using the send budget. The watcher or next periodic sweep drains due deliveries after recovery.
+- Ordinary verification sends no event. A failed preflight prevents a live send. Each successful `--live` check retains one labeled probe in the ledger. Periodic reconciliation never retries probes.
 - Pass `--origin` as a human-readable label (omitting it stores `"main"`).
 - Pass `--progress` (defaults to `<workspace>/PROGRESS.md`) and repeatable `--artifact` for expected outputs. `--prompt-file <path>` (or `--prompt -` via stdin) is also supported for longer briefs.
 - Re-dispatching the same `--task-id` automatically marks the previous `runId` as `superseded: true` so stale runs cannot send conflicting notifications.
@@ -327,7 +334,7 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
 - **台帳登録済みスレッドでは、レーン自身の `lane-notify submit` は必須か？**
   - **通知発火の絶対必須条件ではありません**。`scripts/t3-dispatch.sh`（内部で `t3-dispatch-watch` を実行）で発注すると、`run_id`・`--origin`・`--progress`・`--artifact` が即座に台帳登録され、ラン単位の単発デタッチウォッチャー（既定上限 `watchMaxSec = 14400` 秒＝4 時間）が T3 の終了を監視して `verify_and_relay()` を発火します。加えて定期 `reconcile` LaunchAgent（`local.muse-notify-relay.reconcile`）が 10 分間隔で登録済み dispatch を巡回回収します。
   - **ただし、`完了` 判定には `PROGRESS.md` の更新または指定 `--artifact` の作成・更新が必須です**：
-    - T3 の `completed` に加え、発注後に更新した登録証拠、または作業フォルダ内に実在する候補のみの成果物が必要です。証拠不足時は `completed_missing_evidence`（証拠未確認）になります。
+    - T3 の `completed` に加え、発注後に更新した登録証拠、または作業フォルダ内で発注後に更新した候補の成果物が必要です。証拠不足時は `completed_missing_evidence`（証拠未確認）になります。
     - レーンが `lane-notify submit` を呼ぶと、`--progress` と `--artifact` の一覧が台帳の `candidates[run_id]` へ保存されます。レーン実行中に提出して `deferred_still_running` となった場合でも候補は保持され、後続のウォッチャーまたは定期 `reconcile` が終了検知時に引き継いで照合に使います。
 - **T3 状態の分類ルール（終端状態 vs 非終端状態）**：
   - イベントの作成・送信を行うのは、`t3 thread show --json` が **真の終端状態** を返したときだけです：
@@ -340,7 +347,7 @@ tail -n 50 ~/.muse-relay/logs/relay-watch.log
   - [`scripts/install-reconcile-launchd.sh`](./scripts/install-reconcile-launchd.sh)（`scripts/install-launchd.sh` からも自動呼出し）により、常駐リレーと同じ GUI セッション（`gui/<uid>`）で動作する LaunchAgent `local.muse-notify-relay.reconcile` が導入されます。**600 秒（10 分）間隔**で [`scripts/run-reconcile.sh`](./scripts/run-reconcile.sh)（`t3-lane-relay reconcile --ensure-service`）を実行し、タイムスタンプ付き JSON ログを `~/.muse-relay/logs/reconcile.log`（標準エラー：`reconcile.err.log`）へ出力します。
   - 定期ジョブは `t3-lane-relay reconcile --ensure-service` を実行します。登録済みサービスの終了時は `KeepAlive=true` で再起動します。巡回時には配達前に GUI ドメインとソケットの `status` 応答を確認し、未ロードなら `bootstrap`、無応答が続けば `kickstart -k` で復旧します。`~/.muse-relay/logs/reconcile.log` の `serviceHealth.state` と台帳の `serviceRecoveries`（復旧・失敗の直近100件）で結果を確認できます。
   - 登録と応答を確認すると `healthy`（正常）または `recovered`（復旧）になります。`failed`（失敗）の巡回は再送枠を消費せず異常終了します。手動の `reconcile` 単独や `--dry-run` はサービスを操作しません。自動復旧には GUI ログインと定期ジョブの稼働が必要です。計画停止時は先に定期ジョブを停止してください。更新時は `npm run install:service` で両方の plist を反映します。
-  - `reconcile` は既に最終確定の `sent_acked`（格下げなし）に達した dispatch を巡回対象から除外し、`pending_send` または `retry_waiting` かつ `attempts < maxRetryAttempts`（既定 3 回）のイベントだけを再送します。再送上限超過（`pending_watchdog_recovery`）、タイムアウトによる受理不明（`send_unknown`）、恒久 4xx（`rejected_permanent`）、宛先未設定（`blocked_no_session_id`）は自動再送されないため、`t3-lane-relay list-pending` で確認してください。
+  - `reconcile` は格下げのない終端イベントを記録済みのランでは T3 への再照会を省き、`pending_send` または `retry_waiting` かつ `attempts < maxRetryAttempts`（既定 3 回）のイベントだけを再送します。再送上限超過（`pending_watchdog_recovery`）、タイムアウトによる受理不明（`send_unknown`）、恒久 4xx（`rejected_permanent`）、宛先未設定（`blocked_no_session_id`）は自動再送されないため、`t3-lane-relay list-pending` で確認してください。
 
 単発ウォッチャーと `reconcile` は、追跡中の同一スレッドで T3 の run ordinal が増えると、担当プロバイダー・モデルを照合し、旧 run を superseded にします。発注日時・証拠条件・宛先は引き継ぎます。別の後続登録や終端イベントがある場合、またはレーンの自己申告だけでは切り替えません。`t3-lane-relay show <eventRefId>` の `dispatchSnapshot` で `threadId`・`runId`・`continuedFrom`・`originChannel` を確認できます。
 
@@ -422,7 +429,7 @@ decision-api list
 decision-api show "$id"
 ```
 
-`request` は元の依頼要旨、`decision` はシロが決めた方針です。どちらも空でない文字列で、`~/.local/bin/gemini-api` 経由で Gemini に送信します。mini では Keychain を利用できる GUI ログインセッションで実行してください。秘密情報は入力しないでください。履歴は `~/.decision-api/history/`（ディレクトリ 0700、ファイル 0600）に平文で保存します。一覧と照会はローカルで完結します。
+`request` は元の依頼要旨、`decision` はシロが決めた方針です。どちらも空でない文字列で、`~/.local/bin/gemini-api` 経由で Gemini に送信します。mini では Keychain を利用できる GUI ログインセッションで実行してください。秘密情報は入力しないでください。履歴は `~/.decision-api/history/`（ディレクトリ 0700、ファイル 0600）に平文で保存します。一覧と照会はローカルで完結します。`list` は破損した履歴を警告して他の履歴を表示します。破損した履歴の `show` は失敗します。
 
 `source` を必ず確認します。CLI 不在、認証失敗、60秒のタイムアウト、API エラー、応答形式不備の場合は `source: "template"` と `fallbackReason` を返し、正常終了します。決定内容の空行を除く1行につき1件に分解するため、発注前に完了条件を具体化してください。入力不備や保存失敗では異常終了します。
 
@@ -463,7 +470,14 @@ t3-dispatch send \
 
 発注時は `--origin-session-id` に依頼元チャットの UUID を渡します。定期発注では予約時にその UUID を保存するか、`--origin-from-run-id "<依頼元のrun_id>"` で指定した台帳の1件から引き継ぎます。プロジェクト名や直近のチャットからは推測しません。未指定・形式不正・固定フォールバック UUID は T3 起動前に拒否します。手動の `register-dispatch` は依頼元 UUID が必須です。合成ラン `verify-live` は `fallback_session` 専用です。
 
-作業フォルダ外の証拠は `--progress` または `--artifact` に絶対パスで登録します。登録時の正規化済みパスだけが対象で、同じフォルダの別ファイルやリンク先の差し替えは認めません。更新時刻は発注から T3 終了まで（前後1秒の許容、終了時刻が取得できる場合に上限を適用）です。T3 が完了しても証拠不足なら `証拠未確認` として再照合を続け、検証済みの完了には数えません。更新後は新しい区分を受け付けるため中継サービスを再起動してください。
+作業フォルダ外の証拠は `--progress` または `--artifact` に絶対パスで登録します。登録時の正規化済みパスだけが対象で、同じフォルダの別ファイルやリンク先の差し替えは認めません。更新時刻は発注から T3 終了まで（前後1秒の許容、終了時刻が取得できる場合に上限を適用）です。T3 が完了しても証拠不足なら `証拠未確認` として再照合を続け、検証済みの完了には数えません。更新後は中継サービスを再起動してください。
+
+**発注・復旧時の注意点**
+
+- 新規発注は依頼元 UUID が必須です。固定宛先は検証プローブと依頼元のない旧台帳用です。run ID の重複登録や古い ordinal への巻き戻しを拒否します。T3 の識別情報が欠落・矛盾した場合は照合を保留します。
+- 証拠の相対パスは作業フォルダ基準です。進捗ファイルは登録先を優先します。候補として提出した成果物を含め、作業フォルダ内にも外部と同じ更新時刻の条件を適用します。完了確定時に未送信の「証拠未確認」は `superseded_evidence` になり、以後のファイル削除で完了を取り消しません。
+- サービスは送信直前に台帳に送信中の記録を残します。応答不明なら履歴を確認してください。ソケット不通・未接続・キュー満杯は `deferrals` に数え、送信枠を消費しません。復旧後はウォッチャーまたは定期巡回が期限到来分を順次配達します。
+- 通常検証では通知しません。事前検査が失敗するとライブ送信も止まります。`--live` 成功時は識別表示付きのプローブ1件が台帳に残ります。定期巡回ではプローブを再送しません。
 - `--origin` には元の依頼先チャット名などの人間向け識別子を指定してください（省略時は `"main"`）。
 - `--progress`（省略時は `<workspace>/PROGRESS.md`）と `--artifact`（複数回指定可）で期待成果物を登録できます。長文ブリーフは `--prompt-file <path>`（または `--prompt -` で標準入力）も使えます。
 - 同一 `--task-id` で再発注すると、前の `runId` は自動で `superseded: true` となり旧版の誤報を防ぎます。

@@ -460,7 +460,7 @@ async def run_async_tests():
             assert shown_direct["event"]["delivery"]["sessionId"] == origin_sid
             assert shown_direct["event"]["delivery"]["routing"] == "origin_session"
 
-            # 2) Registered WITHOUT originSessionId -> falls back to fixed test_sid
+            # 2) Legacy ledger WITHOUT originSessionId -> falls back to fixed test_sid
             direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:2"
             direct_t3["completedAt"] = "2020-01-01T00:00:00Z"
             fb_reg = direct_ctrl.register_dispatch(
@@ -469,13 +469,19 @@ async def run_async_tests():
                 run_id="run:thread:mcp%3Adirect-thread-1:ordinal:2",
                 assigned_provider="provider-direct",
                 assigned_model="model-direct",
-                origin_channel="main",
+                origin_channel="main", origin_session_id=origin_sid,
                 work_dir=str(direct_work),
                 progress_path=str(direct_progress),
                 revision="r1",
             )
-            assert fb_reg["ok"] is True and fb_reg["dispatch"]["originSessionId"] is None
+            assert fb_reg["ok"]
+            legacy = direct_ctrl.ledger.load()
+            legacy["dispatches"][direct_t3["latestRunId"]]["originSessionId"] = None
+            legacy["dispatches"][direct_t3["latestRunId"]].pop("originRequired")
+            legacy["dispatches"][direct_t3["latestRunId"]]["dispatchedAt"] = "2019-12-31T23:59:50Z"
+            direct_ctrl.ledger.save(legacy)
             direct_progress.write_text("# Direct Routing\\nFallback check.\\n", encoding="utf-8")
+            os.utime(direct_progress, (1577836800, 1577836800))
             fb_res = await send_via_real_socket(
                 direct_ctrl,
                 task_id="task-direct-fallback",
@@ -496,6 +502,7 @@ async def run_async_tests():
                 blocked = await rpc_unix(notify_sock, {**matched, **mismatch})
                 assert blocked["deliveryState"] == "unverified_ledger_event"
             assert len(fake_session.sent) == 2
+            assert (await rpc_unix(notify_sock, matched))["deliveryState"] == "unverified_ledger_event"
             assert fake_session.sent[-1]["message"].splitlines()[1] == "task=task-direct-fallback completedAt=2020-01-01T00:00:00Z 【遅延配達】"
             event = direct_ctrl.show_event(fb_res["eventRefId"])["event"]
             def render(seconds):
@@ -541,7 +548,7 @@ async def run_async_tests():
             # 3) Corrupted non-UUID originSessionId in ledger fails closed (never falls back silently)
             direct_t3["latestRunId"] = "run:thread:mcp%3Adirect-thread-1:ordinal:3"
             direct_ctrl.register_dispatch(
-                task_id="task-corrupt-origin",
+                task_id="task-corrupt-origin", origin_session_id=origin_sid,
                 thread_id="mcp:direct-thread-1",
                 run_id="run:thread:mcp%3Adirect-thread-1:ordinal:3",
                 assigned_provider="provider-direct",
@@ -568,11 +575,21 @@ async def run_async_tests():
                 "status": 400,
                 "response": {"ok": False, "error": {"code": "invalid_params", "message": "invalid session_id"}},
             }
+            pending = direct_ctrl.ledger.load()
+            pending["events"][matched["dedupKey"]]["delivery"]["state"] = "pending_send"
+            direct_ctrl.ledger.save(pending)
             n_err = await rpc_unix(notify_sock, matched)
             assert n_err["ok"] is False
             assert n_err["deliveryState"] == "rejected_by_muse"
             assert n_err["httpStatus"] == 400
             assert n_err["error"] == "invalid_params: invalid session_id"
+
+            for reply, state in [({"ok": True, "status": 403}, "rejected_by_muse"),
+                                 ({"status": 200}, "send_unknown")]:
+                fake_session.next_reply = reply
+                direct_ctrl.ledger.save(pending)
+                assert (await rpc_unix(notify_sock, matched))["deliveryState"] == state
+                assert (await rpc_unix(notify_sock, matched))["deliveryState"] == "unverified_ledger_event"
 
             # Fail-closed when notify_session_id is unset OR non-UUID slug
             svc_unset = MuseRelayService(identity=ident, executor=HealthOnlyExecutor(Account.current()), sdk_token=DUMMY_TOKEN, ledger_path=direct_ledger_file, notify_session_id="")
@@ -631,6 +648,7 @@ async def run_async_tests():
                 clock=lambda: fake_clock[0],
             )
             assert ctrl.register_dispatch(
+                origin_session_id=origin_sid,
                 task_id="task-sample-01",
                 thread_id="mcp:thread-001",
                 run_id="run:thread:mcp%3Athread-001:ordinal:1",
@@ -688,6 +706,7 @@ async def run_async_tests():
 
             # Superseded & false completion override
             ctrl.register_dispatch(
+                origin_session_id=origin_sid,
                 task_id="task-sample-01",
                 thread_id="mcp:thread-001",
                 run_id="run:thread:mcp%3Athread-001:ordinal:2",
@@ -710,7 +729,7 @@ async def run_async_tests():
             empty_dir.mkdir()
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:3"
             t3_state["status"] = "completed"
-            ctrl.register_dispatch(task_id="task-no-ev", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:3", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(empty_dir), revision="r1")
+            ctrl.register_dispatch(origin_session_id=origin_sid, task_id="task-no-ev", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:3", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(empty_dir), revision="r1")
             no_ev = ctrl.verify_and_relay(task_id="task-no-ev", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:3")
             assert no_ev["category"] == "証拠未確認"
             assert ctrl.show_event(no_ev["eventRefId"])["event"]["dedupTuple"]["terminalStatus"] == "completed_missing_evidence"
@@ -747,7 +766,7 @@ async def run_async_tests():
             # send_unknown non-resend + confirm_undelivered
             rpc_mode["mode"] = "send_unknown"
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:4"
-            ctrl.register_dispatch(task_id="task-timeout", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:4", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            ctrl.register_dispatch(origin_session_id=origin_sid, task_id="task-timeout", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:4", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
             unk = ctrl.verify_and_relay(task_id="task-timeout", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:4")
             assert unk["outcome"] == "send_unknown"
             assert ctrl.verify_and_relay(task_id="task-timeout", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:4")["outcome"] == "send_unknown_requires_history_check"
@@ -756,9 +775,9 @@ async def run_async_tests():
             assert ctrl.verify_and_relay(task_id="task-timeout", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:4")["outcome"] == "sent_acked"
 
             # Bounded 3 retries -> pending_watchdog_recovery
-            rpc_mode["mode"] = "not_connected"
+            rpc_mode["mode"] = "http_503"
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:5"
-            ctrl.register_dispatch(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            ctrl.register_dispatch(origin_session_id=origin_sid, task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
             assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5")["outcome"] == "retry_waiting"
             fake_clock[0] += 10
             assert ctrl.verify_and_relay(task_id="task-offline", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:5")["outcome"] == "retry_waiting"
@@ -777,7 +796,7 @@ async def run_async_tests():
             # Permanent 4xx rejection stops immediately without retry_waiting
             rpc_mode["mode"] = "http_400"
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:6"
-            ctrl.register_dispatch(task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            ctrl.register_dispatch(origin_session_id=origin_sid, task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
             perm = ctrl.verify_and_relay(task_id="task-bad-session", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:6")
             assert perm["ok"] is False and perm["outcome"] == "rejected_permanent"
             assert perm["httpStatus"] == 400 and perm["error"] == "invalid_params: invalid session_id"
@@ -788,7 +807,7 @@ async def run_async_tests():
             # Transient 5xx rejection remains retryable
             rpc_mode["mode"] = "http_503"
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:7"
-            ctrl.register_dispatch(task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
+            ctrl.register_dispatch(origin_session_id=origin_sid, task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7", assigned_provider="provider-a", assigned_model="model-a", work_dir=str(work_dir), progress_path=str(progress_file), revision="r1")
             s503 = ctrl.verify_and_relay(task_id="task-503", thread_id="mcp:thread-001", run_id="run:thread:mcp%3Athread-001:ordinal:7")
             assert s503["ok"] is False and s503["outcome"] == "retry_waiting" and s503["httpStatus"] == 503
 
@@ -803,6 +822,7 @@ async def run_async_tests():
             t3_state["latestRunId"] = "run:thread:mcp%3Athread-001:ordinal:8"
             t3_state["status"] = "completed"
             ctrl.register_dispatch(
+                origin_session_id=origin_sid,
                 task_id="task-exp-stale",
                 thread_id="mcp:thread-001",
                 run_id="run:thread:mcp%3Athread-001:ordinal:8",
@@ -833,6 +853,7 @@ async def run_async_tests():
             t3_state["latestRunId"] = wait_run_id
             t3_state["status"] = "waiting"
             assert ctrl.register_dispatch(
+                origin_session_id=origin_sid,
                 task_id="task-waiting-to-completed",
                 thread_id="mcp:thread-001",
                 run_id=wait_run_id,
@@ -883,6 +904,7 @@ async def run_async_tests():
             t3_state["latestRunId"] = legacy_run_id
             t3_state["status"] = "waiting"
             assert ctrl.register_dispatch(
+                origin_session_id=origin_sid,
                 task_id="task-legacy-waiting",
                 thread_id="mcp:thread-001",
                 run_id=legacy_run_id,
@@ -968,7 +990,7 @@ async def run_async_tests():
             broken_path = tmp / "broken.json"
             broken_path.write_text("{")
             try:
-                NotifyRelayController(ledger_path=broken_path).register_dispatch(**fields)
+                NotifyRelayController(ledger_path=broken_path).register_dispatch(**fields, origin_session_id=origin_sid)
                 raise AssertionError("corrupt ledger was overwritten")
             except ValueError:
                 assert broken_path.read_text() == "{"
@@ -1002,15 +1024,15 @@ async def run_async_tests():
             state["latestRunId"] = later
             instant = NotifyRelayController(ledger_path=tmp / "instant.json",
                 t3_show_runner=lambda tid: dict(state), socket_rpc=follow.socket_rpc)
-            instant.register_dispatch(**fields, work_dir=str(work_dir))
+            instant.register_dispatch(**fields, origin_session_id=origin_sid, work_dir=str(work_dir))
             progress_file.write_text("final")
             row = instant.reconcile_once()["checkedDispatches"][0]
             assert row["runId"] == later and row["outcome"] == "sent_acked"
             assert instant.show_event(row["eventRefId"])["event"]["category"] == "完了"
             conflict = NotifyRelayController(ledger_path=tmp / "conflict.json",
                 t3_show_runner=lambda tid: dict(state), socket_rpc=follow.socket_rpc)
-            conflict.register_dispatch(**fields)
-            conflict.register_dispatch(task_id="different", thread_id=state["threadId"], run_id=later)
+            conflict.register_dispatch(origin_session_id=origin_sid, **fields)
+            conflict.register_dispatch(origin_session_id=origin_sid, task_id="different", thread_id=state["threadId"], run_id=later)
             assert conflict.verify_and_relay(**fields)["error"] == "run_id_not_latest"
             assert conflict.ledger.load()["dispatches"][later]["taskId"] == "different"
             assert len(calls) == 2
@@ -1272,6 +1294,7 @@ asyncio.run(main())
       T3_BIN: mockT3,
     };
 
+    const verifier = path.join(PROJECT_ROOT, "scripts", "verify-step4.mjs");
     const vr = runOrThrow(
       process.execPath,
       [
@@ -1299,6 +1322,17 @@ asyncio.run(main())
     const probe = persisted.events[persisted.eventByRef[out.live.eventRefId]];
     assert.equal(probe.dispatchSnapshot.originChannel, "verify-live");
     assert.equal(probe.delivery.state, "sent_acked");
+    const before = fs.readFileSync(ledgerPath, "utf8");
+    const failed = spawnSync(process.execPath, [verifier, "--live", "--json"], {
+      env: { ...verifyEnv, T3_BIN: path.join(tmpDir, "missing") }, encoding: "utf8",
+    });
+    assert.equal(failed.status, 1);
+    assert.equal(JSON.parse(failed.stdout).preflight.ok, false);
+    assert.equal(fs.readFileSync(ledgerPath, "utf8"), before);
+    const collision = spawnSync(process.execPath, [verifier, "--report", ledgerPath],
+      { env: verifyEnv, encoding: "utf8" });
+    assert.notEqual(collision.status, 0);
+    assert.equal(fs.readFileSync(ledgerPath, "utf8"), before);
     assert.equal(fs.existsSync(reportPath), true);
 
     return {
@@ -1377,6 +1411,13 @@ sys.exit(1)
       ], { env, encoding: "utf8" });
       assert.equal(JSON.parse(fixed.stdout).error, "reserved_fallback_session");
       assert.ok(!fs.existsSync(ledgerPath));
+    }
+    for (const flag of ["--task-id", "--revision"]) {
+      const invalid = spawnSync("bash", [
+        path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,
+        "--prompt", "invalid", flag, "bad value", "--origin-session-id", TEST_ORIGIN_SESSION_UUID,
+      ], { env: { ...env, T3_BIN: "/missing" }, encoding: "utf8" });
+      assert.match(JSON.parse(invalid.stdout).error, /^invalid_(taskId|revision)$/);
     }
     const missingOrigin = spawnSync("bash", [
       path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,

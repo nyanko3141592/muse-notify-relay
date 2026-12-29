@@ -252,12 +252,12 @@ async function runLiveVerification(preflight) {
     { relayStatus }
   );
 
-  if (!ready) {
+  if (!ready || !preflight.ok) {
     return {
       ok: false,
       ready: false,
       checks: liveChecks,
-      error: "muse-notify-relay is not yet paired & connected with a valid SDK token.",
+      error: !preflight.ok ? "Preflight failed. No probe sent." : "Relay connection unavailable.",
     };
   }
 
@@ -323,14 +323,7 @@ sent = ctrl.submit_candidate(
     artifacts=[str(artifact)],
     revision="r1",
 )
-dup = ctrl.submit_candidate(
-    task_id=task_id,
-    thread_id=thread_id,
-    run_id=run_id,
-    claimed_status="completed",
-    progress_path=str(progress),
-    revision="r1",
-)
+dup = ctrl.verify_and_relay(task_id=task_id, thread_id=thread_id, run_id=run_id) if sent.get("outcome") == "sent_acked" else {}
 shown = ctrl.show_event(sent["eventRefId"]) if sent.get("eventRefId") else {"ok": False}
 rec = ctrl.reconcile_once(dry_run=True)
 
@@ -417,7 +410,15 @@ async function waitUntilConnected() {
 
 async function main() {
   const startedAt = new Date().toISOString();
-  const preflight = await runPreflightChecks();
+  if (reportPath) {
+    const report = fs.statSync(reportPath, { throwIfNoEntry: false });
+    const ledger = fs.statSync(cfg.resolved.ledgerPath, { throwIfNoEntry: false });
+    if (path.resolve(reportPath) === path.resolve(cfg.resolved.ledgerPath) ||
+        (report && ledger && report.dev === ledger.dev && report.ino === ledger.ino)) {
+      throw new Error("Report path conflicts with relay ledger");
+    }
+  }
+  let preflight = await runPreflightChecks();
 
   let live = null;
   let mode = "preflight";
@@ -439,6 +440,7 @@ async function main() {
       else console.error("[verify] Timed out waiting for pairing/connection.");
       process.exit(1);
     }
+    preflight = await runPreflightChecks();
     live = await runLiveVerification(preflight);
   } else if (liveRequested) {
     mode = "live";

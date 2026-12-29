@@ -396,7 +396,7 @@ class MuseRelayService(Service):
             return blocked
 
         origin = dispatch.get("originSessionId")
-        if origin:
+        if origin or dispatch.get("originRequired"):
             if (isinstance(origin, str) and _SESSION_ID_RE.fullmatch(origin)
                     and origin.lower() != (self.notify_session_id or "").lower()):
                 return origin, "origin_session", None, ev
@@ -520,9 +520,9 @@ class MuseRelayService(Service):
                 local_run_completion, snap["threadId"], snap["runId"]
             )
         body = format_fixed_notify_template(event_ref_id, category, event, time.time())
-        return await self._send_fixed(event_ref_id, category, target_session_id, routing, body)
+        return await self._send_fixed(event_ref_id, category, target_session_id, routing, body, dedup_key)
 
-    async def _send_fixed(self, event_ref_id, category, target_session_id, routing, fixed_body):
+    async def _send_fixed(self, event_ref_id, category, target_session_id, routing, fixed_body, dedup_key=None):
         if self._notify_inflight >= NOTIFY_MAX_QUEUE_INFLIGHT:
             return {
                 "ok": False,
@@ -543,6 +543,22 @@ class MuseRelayService(Service):
                         "sessionId": target_session_id,
                         "routing": routing,
                     }
+
+                if dedup_key:
+                    # Claim at the last possible moment, after waiting for the queue.
+                    # If the client or service dies after send, require a history check.
+                    ledger = RelayLedger(self.ledger_path)
+                    with ledger.locked():
+                        target, _, _, event = self._resolve_target_session(event_ref_id, dedup_key, category)
+                        delivery = event["delivery"] if event else {}
+                        if (target != target_session_id
+                                or delivery.get("state") not in ("pending_send", "retry_waiting")
+                                or delivery["attempts"] >= delivery["maxAttempts"]
+                                or (delivery.get("nextRetryAt") or 0) > time.time()):
+                            return {"ok": False, "deliveryState": "unverified_ledger_event"}
+                        data = ledger.load()
+                        data["events"][dedup_key]["delivery"].update(state="send_unknown", nextRetryAt=None)
+                        ledger.save(data)
 
                 log.info(
                     "relaying verified event ref=%s category=%s to side-chat session=%s routing=%s",
@@ -569,8 +585,8 @@ class MuseRelayService(Service):
                 except Exception as exc:
                     return {
                         "ok": False,
-                        "deliveryState": "send_error",
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "deliveryState": "send_unknown",
+                        "error": type(exc).__name__,
                         "eventRefId": event_ref_id,
                         "sessionId": target_session_id,
                         "routing": routing,
@@ -580,9 +596,12 @@ class MuseRelayService(Service):
                 http_status = ack.get("status") if isinstance(ack, dict) and isinstance(ack.get("status"), int) else None
                 ack_rejected = (
                     not isinstance(ack, dict)
-                    or not ack.get("ok")
+                    or ack.get("ok") is not True
+                    or (http_status is not None and not 200 <= http_status < 300)
                     or (isinstance(resp_body, dict) and resp_body.get("ok") is False)
                 )
+                if not isinstance(ack, dict) or not isinstance(ack.get("ok"), bool):
+                    return {"ok": False, "deliveryState": "send_unknown", "error": "invalid Muse ACK"}
                 if ack_rejected:
                     err_detail = _extract_muse_error(ack)
                     log.warning(

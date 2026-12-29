@@ -67,3 +67,27 @@ test('invalid inputs and paths return nonzero without creating records', t => {
   }
   assert.deepEqual(ok(['list']), []);
 });
+
+test('a damaged history entry does not hide intact decisions', t => {
+  const { home, ok, call } = fixture(t);
+  const good = ok(args);
+  const bad = ok(args);
+  const path = join(home, '.decision-api/history', bad.id + '.json');
+  for (const content of ['{', JSON.stringify(good), '{}']) {
+    writeFileSync(path, content);
+    const result = call(['list']);
+    assert.equal(result.status, 0);
+    assert.match(result.stderr, /Unreadable decision/);
+    assert.deepEqual(JSON.parse(result.stdout).map(r => r.id), [good.id]);
+    assert.equal(call(['show', bad.id]).status, 1);
+  }
+});
+
+test('failed history creation never reports a generated decision', t => {
+  const { home, call } = fixture(t);
+  writeFileSync(join(home, '.decision-api'), 'occupied');
+  const result = call(args);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /history error/);
+});

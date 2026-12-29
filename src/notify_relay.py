@@ -216,13 +216,11 @@ class RelayLedger:
         self.lock_path = path.parent / f".{path.name}.lock"
 
     @contextlib.contextmanager
-    def locked(self, *, watchdog: bool = False):
+    def locked(self, *, watchdog: bool = False, purpose: str = ""):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
         lock_path = self.lock_path.with_suffix(".watchdog.lock") if watchdog else self.lock_path
+        if purpose:
+            lock_path = self.lock_path.with_suffix(f".{purpose}.lock")
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -292,8 +290,7 @@ def default_t3_show_runner(thread_id: str) -> dict[str, Any]:
         check=False,
     )
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(f"t3 thread show failed: {err}")
+        raise RuntimeError(f"t3 thread show failed: exit {proc.returncode}")
     parsed = json.loads(proc.stdout)
     if not isinstance(parsed, dict):
         raise ValueError("unexpected non-object output from t3 thread show --json")
@@ -310,9 +307,11 @@ def default_relay_socket_rpc(socket_path: Path, payload: dict[str, Any], timeout
     if not socket_path.exists():
         return {"ok": False, "deliveryState": "socket_unavailable", "error": f"relay socket not found: {socket_path}"}
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
     sock.settimeout(timeout_s)
     try:
         sock.connect(str(socket_path))
+        connected = True
         sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         buf = b""
         while b"\n" not in buf:
@@ -325,11 +324,13 @@ def default_relay_socket_rpc(socket_path: Path, payload: dict[str, Any], timeout
         if not buf:
             return {"ok": False, "deliveryState": "send_unknown", "error": "empty reply from notify relay socket"}
         line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
-        return json.loads(line)
-    except socket.timeout:
-        return {"ok": False, "deliveryState": "send_unknown", "error": "timeout waiting for notify relay socket"}
-    except OSError as exc:
-        return {"ok": False, "deliveryState": "socket_unavailable", "error": f"{type(exc).__name__}: {exc}"}
+        reply = json.loads(line)
+        if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+            raise ValueError("invalid reply")
+        return reply
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "deliveryState": "send_unknown" if connected else "socket_unavailable",
+                "error": type(exc).__name__}
     finally:
         sock.close()
 
@@ -392,21 +393,21 @@ def _verify_artifacts(
 ) -> dict[str, Any]:
     work_dir_str = dispatch.get("workDir") or ""
     work_dir = Path(work_dir_str).expanduser().resolve() if work_dir_str else None
-    dispatched_epoch = parse_iso_ts(dispatch.get("dispatchedAt")) or 0.0
+    dispatched_epoch = parse_iso_ts(dispatch.get("dispatchedAt"))
 
     completed_epoch = parse_iso_ts(completed_at)
 
-    def fresh(mtime: float, external: bool) -> bool:
+    def fresh(mtime: float) -> bool:
         # Shared journals may be updated by another run before a later reconcile.
-        return mtime >= dispatched_epoch - 1.0 and (
-            not external or completed_epoch is None or mtime <= completed_epoch + 1.0
+        return dispatched_epoch is not None and mtime >= dispatched_epoch - 1.0 and (
+            completed_epoch is None or mtime <= completed_epoch + 1.0
         )
 
     # Registration stores canonical paths. Never re-resolve the allowlist itself:
     # a link swapped after dispatch must not authorize a new target.
     registered = dispatch.get("progressPath") or (str(work_dir / "PROGRESS.md") if work_dir else "")
     progress_path = Path(registered) if registered else None
-    if progress_override:
+    if progress_override and not registered:
         candidate = Path(progress_override).expanduser()
         if work_dir and is_within_dir(candidate, work_dir):
             progress_path = candidate
@@ -424,7 +425,7 @@ def _verify_artifacts(
         st = progress_path.stat()
         progress_exists = True
         progress_mtime = st.st_mtime
-        progress_updated = fresh(st.st_mtime, not progress_within)
+        progress_updated = fresh(st.st_mtime)
         progress_sha = sha256_file_prefix(progress_path)
 
     combined: list[tuple[str, str]] = []
@@ -465,7 +466,7 @@ def _verify_artifacts(
                 "exists": True,
                 "sizeBytes": st.st_size,
                 "sha256Prefix": sha256_file_prefix(p),
-                "updatedSinceDispatch": fresh(st.st_mtime, external),
+                "updatedSinceDispatch": fresh(st.st_mtime),
             })
         else:
             verified_artifacts.append({
@@ -478,7 +479,7 @@ def _verify_artifacts(
             })
 
     has_verified_artifact = any(
-        a["exists"] and (a["updatedSinceDispatch"] or (not a["external"] and a["source"] == "candidate"))
+        a["exists"] and a["updatedSinceDispatch"]
         for a in verified_artifacts
     )
     evidence_ok = bool((progress_exists and progress_updated) or has_verified_artifact)
@@ -610,13 +611,21 @@ class NotifyRelayController:
         if any(probe) and (not all(probe) or raw_origin_sid):
             return {"ok": False, "error": "invalid_verify_dispatch"}
 
+        if not all(probe) and not raw_origin_sid:
+            return {"ok": False, "error": "missing_originSessionId"}
+        if all(probe) and (not re.fullmatch(r"step4-verify-[0-9]+", task_id)
+                           or run_id != "run:step4-live-verify:" + task_id.removeprefix("step4-verify-")):
+            return {"ok": False, "error": "invalid_verify_dispatch"}
+        if run_id.startswith("run:thread:") and not re.fullmatch(
+                "run:thread:" + re.escape(quote(thread_id, safe="")) + r":ordinal:[1-9][0-9]{0,17}", run_id):
+            return {"ok": False, "error": "invalid_runId"}
+
         now_iso = utc_now_iso()
         resolved_work_dir = str(Path(work_dir).expanduser().resolve()) if work_dir else ""
-        resolved_progress = (
-            str(Path(progress_path).expanduser().resolve())
-            if progress_path
-            else (str(Path(resolved_work_dir) / "PROGRESS.md") if resolved_work_dir else "")
-        )
+        progress = Path(progress_path or "PROGRESS.md").expanduser()
+        if resolved_work_dir and not progress.is_absolute():
+            progress = Path(resolved_work_dir) / progress
+        resolved_progress = str(progress.resolve()) if progress_path or resolved_work_dir else ""
         normalized_artifacts: list[str] = []
         for raw_art in (expected_artifacts or []):
             if not raw_art or not isinstance(raw_art, str):
@@ -634,6 +643,16 @@ class NotifyRelayController:
         with self.ledger.locked():
             data = self.ledger.load()
             prev_run_id = data["latestTaskRun"].get(task_id)
+            if run_id in data["dispatches"]:
+                return {"ok": False, "error": "run_already_registered"}
+            if run_id.startswith("run:thread:"):
+                prefix, ordinal = run_id.rsplit(":", 1)
+                for rid in data["dispatches"]:
+                    base, _, number = rid.rpartition(":")
+                    if base == prefix and number.isdigit() and int(number) > int(ordinal):
+                        return {"ok": False, "error": "stale_run_ordinal"}
+            if prev_run_id and (all(probe) or data["dispatches"].get(prev_run_id, {}).get("originChannel") == "verify-live"):
+                return {"ok": False, "error": "invalid_verify_dispatch"}
             superseded_prev = None
             if prev_run_id and prev_run_id != run_id and prev_run_id in data["dispatches"]:
                 data["dispatches"][prev_run_id]["superseded"] = True
@@ -649,6 +668,7 @@ class NotifyRelayController:
                 "assignedModel": assigned_model.strip(),
                 "originChannel": origin_channel.strip() or "main",
                 "originSessionId": raw_origin_sid or None,
+                "originRequired": not all(probe),
                 "workDir": resolved_work_dir,
                 "progressPath": resolved_progress,
                 "expectedArtifacts": normalized_artifacts,
@@ -757,7 +777,7 @@ class NotifyRelayController:
                 return {"ok": False, "outcome": "rejected", "error": "task_id_mismatch"}
             if dispatch.get("threadId") != thread_id:
                 return {"ok": False, "outcome": "rejected", "error": "thread_id_mismatch"}
-            if dispatch.get("superseded"):
+            if dispatch.get("superseded") or data["latestTaskRun"].get(task_id) != run_id:
                 return {
                     "ok": False,
                     "outcome": "rejected",
@@ -783,10 +803,18 @@ class NotifyRelayController:
         try:
             raw_t3 = self.t3_show_runner(thread_id)
         except Exception as exc:
-            return {"ok": False, "outcome": "t3_query_failed", "error": str(exc)}
+            return {"ok": False, "outcome": "t3_query_failed", "error": type(exc).__name__}
 
         t3_info = _extract_t3_fields(raw_t3)
-        if t3_info["threadId"] and t3_info["threadId"] != thread_id:
+        nested = raw_t3.get("latestRun")
+        if isinstance(nested, dict):
+            if nested.get("runId") and nested["runId"] != t3_info["latestRunId"]:
+                return {"ok": False, "outcome": "t3_query_failed", "error": "conflicting_t3_identity"}
+            if nested.get("status") and str(nested["status"]).strip().lower() != t3_info["status"]:
+                return {"ok": False, "outcome": "t3_query_failed", "error": "conflicting_t3_status"}
+        if not t3_info["threadId"] or not t3_info["latestRunId"]:
+            return {"ok": False, "outcome": "t3_query_failed", "error": "missing_t3_identity"}
+        if t3_info["threadId"] != thread_id:
             return {"ok": False, "outcome": "rejected", "error": "t3_thread_id_mismatch"}
         assigned_provider = dispatch.get("assignedProvider") or ""
         assigned_model = dispatch.get("assignedModel") or ""
@@ -816,7 +844,8 @@ class NotifyRelayController:
                     and (not assigned_provider or t3_info["providerInstanceId"] == assigned_provider)
                     and (not assigned_model or t3_info["model"] == assigned_model)
                     and (t3_status in NON_TERMINAL_STATUSES or t3_status in TERMINAL_STATUS_TO_CATEGORY)):
-                successor = self._follow_successor(dispatch, latest)
+                with self.ledger.locked(purpose="dispatch"):
+                    successor = self._follow_successor(dispatch, latest)
             if not successor:
                 return {"ok": False, "outcome": "rejected", "error": "run_id_not_latest",
                         "latestRunId": latest}
@@ -844,13 +873,17 @@ class NotifyRelayController:
             if not merged_progress and prev_candidate.get("progressPath"):
                 merged_progress = prev_candidate["progressPath"]
 
-        artifact_info = _verify_artifacts(
-            dispatch,
-            completed_at=t3_info.get("completedAt"),
-            progress_override=merged_progress,
-            declared_artifacts=merged_artifacts,
-            expected_artifacts=list(dispatch.get("expectedArtifacts") or []),
-        )
+        try:
+            artifact_info = _verify_artifacts(
+                dispatch,
+                completed_at=t3_info.get("completedAt"),
+                progress_override=merged_progress,
+                declared_artifacts=merged_artifacts,
+                expected_artifacts=list(dispatch.get("expectedArtifacts") or []),
+            )
+        except (OSError, RuntimeError, ValueError):
+            # A vanished file or symlink loop must not abort the rest of the sweep.
+            artifact_info = {"evidenceOk": False, "error": "evidence_unreadable"}
 
         category = TERMINAL_STATUS_TO_CATEGORY[t3_status]
         terminal_status = t3_status
@@ -879,6 +912,10 @@ class NotifyRelayController:
             if data["dispatches"].get(run_id, {}).get("superseded"):
                 return {"ok": False, "outcome": "rejected", "error": "superseded_run"}
 
+            # A later file deletion must not generate a second, weaker verdict.
+            final_key = make_dedup_key(task_id, run_id, "completed", revision)
+            if evidence_downgrade and final_key in data["events"]:
+                dedup_key, category = final_key, "完了"
             existing = data["events"].get(dedup_key)
             if existing:
                 event_ref_id = existing["eventRefId"]
@@ -988,6 +1025,10 @@ class NotifyRelayController:
                         "inspectorNote": None,
                     },
                 }
+                if terminal_status == "completed":
+                    prior = data["events"].get(make_dedup_key(task_id, run_id, "completed_missing_evidence", revision))
+                    if prior and prior["delivery"]["state"] in ("pending_send", "retry_waiting"):
+                        prior["delivery"].update(state="superseded_evidence", nextRetryAt=None)
                 data["events"][dedup_key] = event_rec
                 data["eventByRef"][event_ref_id] = dedup_key
                 self.ledger.save(data)
@@ -999,6 +1040,24 @@ class NotifyRelayController:
         return {**self._attempt_deliver(dedup_key, event_ref_id, category), "runId": run_id}
 
     def _attempt_deliver(self, dedup_key: str, event_ref_id: str, category: str) -> dict[str, Any]:
+        # Serialize the check/RPC/ACK cycle without holding the ledger during I/O.
+        with self.ledger.locked(purpose="delivery"):
+            with self.ledger.locked():
+                data = self.ledger.load()
+                ev = data["events"][dedup_key]
+                delivery = ev["delivery"]
+                snap = ev["dispatchSnapshot"]
+                if (data["latestTaskRun"].get(snap["taskId"]) != snap["runId"]
+                        or data["dispatches"][snap["runId"]].get("superseded")):
+                    return {"ok": False, "outcome": "rejected", "error": "superseded_run"}
+                if (delivery["state"] not in ("pending_send", "retry_waiting")
+                        or delivery["attempts"] >= delivery["maxAttempts"]
+                        or (delivery.get("nextRetryAt") or 0) > self.clock()):
+                    return {"ok": True, "outcome": "duplicate_suppressed", "eventRefId": event_ref_id,
+                            "deliveryState": delivery["state"]}
+            return self._send_and_record(dedup_key, event_ref_id, category)
+
+    def _send_and_record(self, dedup_key: str, event_ref_id: str, category: str) -> dict[str, Any]:
         rpc_res = self.socket_rpc(
             self.notify_socket_path,
             {
@@ -1020,7 +1079,13 @@ class NotifyRelayController:
                 return {"ok": False, "outcome": "missing_event", "eventRefId": event_ref_id}
 
             delivery = ev["delivery"]
-            delivery["attempts"] += 1
+            if delivery["state"] == "superseded_evidence":
+                return {"ok": True, "outcome": "superseded_evidence", "eventRefId": event_ref_id}
+            # No Muse request was made during a local outage. Preserve the send budget.
+            if rpc_res.get("deliveryState") in ("socket_unavailable", "not_connected", "queue_full"):
+                delivery["deferrals"] = delivery.get("deferrals", 0) + 1
+            else:
+                delivery["attempts"] += 1
 
             if rpc_res.get("ok") and rpc_res.get("deliveryState") == "sent_acked":
                 delivery["state"] = "sent_acked"
@@ -1050,7 +1115,7 @@ class NotifyRelayController:
                     out["httpStatus"] = delivery["lastHttpStatus"]
                 return out
 
-            dstate = str(rpc_res.get("deliveryState") or "send_error")
+            dstate = str(rpc_res.get("deliveryState") or "send_unknown")
             http_status = rpc_res.get("httpStatus") if isinstance(rpc_res.get("httpStatus"), int) else None
             delivery["lastError"] = str(rpc_res.get("error") or dstate)
             delivery["lastHttpStatus"] = http_status
@@ -1075,14 +1140,16 @@ class NotifyRelayController:
             elif dstate == "invalid_origin_session_id":
                 delivery["state"] = "invalid_origin_session_id"
                 delivery["nextRetryAt"] = None
-            elif is_permanent_4xx:
+            elif is_permanent_4xx or dstate == "unverified_ledger_event":
                 delivery["state"] = "rejected_permanent"
                 delivery["nextRetryAt"] = None
             elif delivery["attempts"] >= delivery["maxAttempts"]:
                 delivery["state"] = "pending_watchdog_recovery"
                 delivery["nextRetryAt"] = None
             else:
-                backoff = self.retry_base_sec * (2 ** (delivery["attempts"] - 1))
+                backoff = self.retry_base_sec * (2 ** max(0, delivery["attempts"] - 1))
+                if dstate in ("socket_unavailable", "not_connected", "queue_full"):
+                    backoff = min(60, self.retry_base_sec * 2 ** min(4, delivery["deferrals"] - 1))
                 delivery["state"] = "retry_waiting"
                 delivery["nextRetryAt"] = now_epoch + backoff
 
@@ -1122,6 +1189,8 @@ class NotifyRelayController:
             unsent = []
             uninspected = []
             for ev in data["events"].values():
+                if ev["delivery"]["state"] == "superseded_evidence":
+                    continue
                 if ev["delivery"]["state"] != "sent_acked":
                     unsent.append(ev)
                 if not ev["inspection"]["inspected"]:
@@ -1148,6 +1217,8 @@ class NotifyRelayController:
             if not dk or dk not in data["events"]:
                 return {"ok": False, "error": "event_not_found"}
             ev = data["events"][dk]
+            if ev["dispatchSnapshot"].get("threadId") == "mcp:step4-live-verify":
+                return {"ok": False, "error": "probe_not_retryable"}
             if ev["delivery"]["state"] not in ("send_unknown", "pending_watchdog_recovery"):
                 return {"ok": False, "error": f"event_state_is_{ev['delivery']['state']}"}
             if data["dispatches"][ev["dispatchSnapshot"]["runId"]].get("superseded"):
@@ -1207,29 +1278,27 @@ class NotifyRelayController:
 
         with self.ledger.locked():
             data = self.ledger.load()
-            final_acked_runs = {
+            final_runs = {
                 ev["dispatchSnapshot"]["runId"]
                 for ev in data["events"].values()
-                if ev.get("delivery", {}).get("state") == "sent_acked"
-                and not ev.get("evidenceDowngrade", False)
+                if not ev.get("evidenceDowngrade", False)
                 and ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
             }
             active_dispatches = [
                 d
                 for d in data["dispatches"].values()
-                if not d.get("superseded") and d.get("runId") not in final_acked_runs
+                if not d.get("superseded") and d.get("runId") not in final_runs
                 and d.get("threadId") != "mcp:step4-live-verify"
             ]
             retryable = [
                 ev
                 for ev in data["events"].values()
                 if not data["dispatches"].get(ev["dispatchSnapshot"]["runId"], {}).get("superseded")
+                and ev["dispatchSnapshot"].get("threadId") != "mcp:step4-live-verify"
+                and not ev.get("evidenceDowngrade")
                 and ev["delivery"]["state"] in ("pending_send", "retry_waiting")
                 and ev["delivery"]["attempts"] < ev["delivery"]["maxAttempts"]
-                and (
-                    ev.get("evidenceDowngrade", False)
-                    or ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
-                )
+                and ev.get("dedupTuple", {}).get("terminalStatus") in TERMINAL_STATUS_TO_CATEGORY
                 and (ev["delivery"].get("nextRetryAt") is None or self.clock() >= float(ev["delivery"]["nextRetryAt"]))
             ]
 

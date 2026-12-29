@@ -147,7 +147,7 @@ muse-relay verify --live
 
 Before dispatch, Shiro passes the request summary and chosen plan to a standalone Node.js CLI. Run `bin/decision-api --stdin < examples/decision-request.json` from the checkout or use the installed `decision-api` command. Review the returned todos before handing them to Codex via `t3-dispatch`. [Usage and history](./USAGE.md#decision-api-before-dispatch)
 
-Generation sends both fields to Gemini through `~/.local/bin/gemini-api`. The CLI opens no listener. It saves records locally and explicitly reports template fallback when generation fails.
+Generation sends both fields to Gemini through `~/.local/bin/gemini-api`. The CLI opens no listener. It saves records locally and explicitly reports template fallback when generation fails. A damaged entry triggers a warning in `list` and leaves other records accessible.
 
 ## Daily Operations
 
@@ -157,7 +157,14 @@ Generation sends both fields to Gemini through `~/.local/bin/gemini-api`. The CL
 
 Use the requester chat UUID for `--origin-session-id`. For scheduled work, save that UUID when scheduling or pass `--origin-from-run-id "<requester-run-id>"` to inherit it from one exact ledger record. Never infer it from a project or the latest chat. The wrapper rejects missing, invalid and fixed fallback UUIDs before T3 starts. Manual `register-dispatch` requires the requester UUID. The synthetic `verify-live` probe uses only `fallback_session`.
 
-Register external evidence with absolute `--progress` or `--artifact` paths. Only the registered canonical files qualify, never neighboring files or redirected links. External evidence must be updated between dispatch and T3 completion (one second tolerance, upper bound when available). A completed run without evidence reports `証拠未確認` (awaiting evidence), remains eligible for reconciliation and does not count as verified completion. Restart the relay service after upgrading to accept the new status.
+Register external evidence with absolute `--progress` or `--artifact` paths. Only the registered canonical files qualify, never neighboring files or redirected links. External evidence must be updated between dispatch and T3 completion (one second tolerance, upper bound when available). A completed run without evidence reports `証拠未確認` (awaiting evidence), remains eligible for reconciliation and does not count as verified completion. Restart the relay service after upgrading.
+
+**Dispatch and recovery safeguards**
+
+- New assignments require a requester UUID. Only live probes and legacy records without a requester use the fixed fallback. A duplicate run ID or older ordinal cannot replace an assignment. Missing or inconsistent T3 identities defer verification.
+- Relative evidence paths start in the work directory. The registered journal takes precedence over a submitted path. Workspace files, including candidate artifacts, must meet the same time window as external evidence. When evidence arrives, an unsent warning becomes `superseded_evidence`. A verified completion stays final.
+- The service claims each send before contacting Muse. A lost ACK requires a history check. A missing socket, offline connection or full queue increments `deferrals` without using the send budget. The watcher or next periodic sweep drains due deliveries after recovery.
+- Ordinary verification sends no event. A failed preflight prevents a live send. Each successful `--live` check retains one labeled probe in the ledger. Periodic reconciliation never retries probes.
 
 **Ledger registration is a strict prerequisite for all notifications** — threads launched via raw `t3 thread start|send` without registration are ignored by `reconcile` and rejected by `lane-notify submit`. Always dispatch via [`scripts/t3-dispatch.sh`](./scripts/t3-dispatch.sh) (symlinked as `~/.local/bin/t3-dispatch`) so `run_id`, `--origin`, `--origin-session-id` (required origin UUID, checked before launch), `--progress`, and `--artifact` are registered immediately before the watcher starts:
 
