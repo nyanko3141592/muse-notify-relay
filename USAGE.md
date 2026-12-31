@@ -122,6 +122,8 @@ lane-notify submit \
 
 #### Decision API before dispatch
 
+Both `t3-dispatch start` and `send` check the brief locally before dispatch. Explicit Shiro production, prohibited DeepSeek routing and irreversible instructions without verifiable approval stop with `decision_blocked`. Missing fallback or exclusions and advice failures warn and continue. Match `checkId` against `~/.muse-relay/logs/decision-checks.jsonl`. [Checks, limits and remediation](./docs/decision-advice.md)
+
 Use either generation command below. Set `id` to a returned record ID for `show`. From the checkout, `bin/decision-api` works with Node.js 22+ without installing the relay.
 
 ```sh
@@ -131,11 +133,11 @@ decision-api list
 decision-api show "$id"
 ```
 
-Supply nonempty strings for `request` (original summary) and `decision` (Shiro's plan). Both go to Gemini via `~/.local/bin/gemini-api`. Use a logged-in GUI session for Keychain access on the mini. Keep secrets out of inputs. History is plaintext under `~/.decision-api/history/` (directory 0700, files 0600). Listing and lookup are local. `list` warns on unreadable entries and displays the remaining records. `show` fails for a damaged entry.
+Supply nonempty strings for `request` (original summary) and `decision` (Shiro's plan). By default this returns local template todos without history. For approved input only, add `--classification public --allow-external` (or `personal`, JSON `classification` and `externalAllowed: true`). This enables history and sends only those two text fields to Gemini outside SSH via `~/.local/bin/gemini-api`. Use a logged-in GUI session for Keychain access on the mini. Keep secrets out of inputs. History is plaintext under `~/.decision-api/history/` (directory 0700, files 0600). Listing and lookup are local. `list` warns on unreadable entries and displays the remaining records. `show` fails for a damaged entry.
 
-Check `source` before dispatch. A missing CLI, authentication error, 60-second timeout, provider failure or invalid response returns `source: "template"` and `fallbackReason` with exit code 0. Each nonblank plan line becomes one todo. Refine generic criteria before dispatch. Invalid input or failed storage exits nonzero.
+Use `decision-api --advise` with JSON on stdin for local advice only. SSH skips Gemini. See [local policy](docs/decision-advice.md). Check `source` before dispatch. A missing CLI, authentication error, 60-second timeout, provider failure or invalid response returns `source: "template"` and `fallbackReason` with exit code 0. Each nonblank plan line becomes one todo. Refine generic criteria before dispatch. Invalid input or failed storage exits nonzero.
 
-For `source: "gemini"` also review each `todos[]` entry against the decision. Include the record ID, `title`, `content` and `acceptanceCriteria` in the prompt file for §4.1. Use `recommendedLane` as advice. Shiro selects the provider and model and dispatches explicitly.
+For `source: "gemini"` also review each `todos[]` entry against the decision. Include the record ID if saved, `title`, `content` and `acceptanceCriteria` in the prompt file for §4.1. Use `recommendedLane` as advice. Shiro selects the provider and model and dispatches explicitly.
 
 #### 4.1 Standard dispatch procedure (always use `scripts/t3-dispatch.sh` / `t3-dispatch`)
 
@@ -420,6 +422,8 @@ lane-notify submit \
 
 #### Decision API 発注前の手順
 
+`t3-dispatch` は新規・追加発注の直前にローカルで照合します。シロによる制作、DeepSeek 系への顧客案件の混入、本人確認を照合できない送信・購入・削除・公開指示は `decision_blocked` で停止します。代替先や禁止事項の不足、助言障害は警告して続行します。`checkId` で `~/.muse-relay/logs/decision-checks.jsonl` を照合できます。[判定範囲と対処](./docs/decision-advice.md)
+
 生成は先頭の2コマンドのどちらかを使います。照会時は返された ID をシェル変数 `id` に設定します。Node.js 22 以上ならリレー未導入でもリポジトリ直下の `bin/decision-api` を実行できます。
 
 ```sh
@@ -429,11 +433,11 @@ decision-api list
 decision-api show "$id"
 ```
 
-`request` は元の依頼要旨、`decision` はシロが決めた方針です。どちらも空でない文字列で、`~/.local/bin/gemini-api` 経由で Gemini に送信します。mini では Keychain を利用できる GUI ログインセッションで実行してください。秘密情報は入力しないでください。履歴は `~/.decision-api/history/`（ディレクトリ 0700、ファイル 0600）に平文で保存します。一覧と照会はローカルで完結します。`list` は破損した履歴を警告して他の履歴を表示します。破損した履歴の `show` は失敗します。
+`request` は元の依頼要旨、`decision` はシロが決めた方針です。空でない文字列が必要です。既定では履歴なしのローカルテンプレートを返します。許可済みの場合のみ `--classification public --allow-external`（個人開発は `personal`、JSON は `classification` と `externalAllowed: true`）を指定すると履歴が有効になり、SSH 以外ではこの2項目を `~/.local/bin/gemini-api` 経由で Gemini に送信します。mini では Keychain を利用できる GUI ログインセッションで実行してください。秘密情報は入力しないでください。履歴は `~/.decision-api/history/`（ディレクトリ 0700、ファイル 0600）に平文で保存します。一覧と照会はローカルで完結します。`list` は破損した履歴を警告して他の履歴を表示します。破損した履歴の `show` は失敗します。
 
-`source` を必ず確認します。CLI 不在、認証失敗、60秒のタイムアウト、API エラー、応答形式不備の場合は `source: "template"` と `fallbackReason` を返し、正常終了します。決定内容の空行を除く1行につき1件に分解するため、発注前に完了条件を具体化してください。入力不備や保存失敗では異常終了します。
+助言のみなら JSON を `decision-api --advise` の標準入力に渡します。SSH では Gemini を呼びません。[判定表と運用手順](docs/decision-advice.md)を参照し、`source` を確認します。CLI 不在、認証失敗、60秒のタイムアウト、API エラー、応答形式不備の場合は `source: "template"` と `fallbackReason` を返し、正常終了します。決定内容の空行を除く1行につき1件に分解するため、発注前に完了条件を具体化してください。入力不備や保存失敗では異常終了します。
 
-`source: "gemini"` の場合も、シロが `todos[]` を決定内容と照合します。履歴 ID と各項目の `title`、`content`、`acceptanceCriteria` を次節の発注文ファイルに入れます。`recommendedLane` を参考にシロが発注先を選び、次節の手順で発注します。CLI は自動発注しません。
+`source: "gemini"` の場合も、シロが `todos[]` を決定内容と照合します。履歴 ID（保存時のみ）と各項目の `title`、`content`、`acceptanceCriteria` を次節の発注文ファイルに入れます。`recommendedLane` を参考にシロが発注先を選び、次節の手順で発注します。CLI は自動発注しません。
 
 #### 4.1 発注の標準手順（必須：`scripts/t3-dispatch.sh`／`t3-dispatch` を使用）
 

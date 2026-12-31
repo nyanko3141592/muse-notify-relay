@@ -145,9 +145,11 @@ muse-relay verify --live
 
 ## Decision API
 
-Before dispatch, Shiro passes the request summary and chosen plan to a standalone Node.js CLI. Run `bin/decision-api --stdin < examples/decision-request.json` from the checkout or use the installed `decision-api` command. Review the returned todos before handing them to Codex via `t3-dispatch`. [Usage and history](./USAGE.md#decision-api-before-dispatch)
+Both `t3-dispatch start` and `send` check the brief locally before dispatch. Explicit Shiro production, prohibited DeepSeek routing and irreversible instructions without verifiable approval stop with `decision_blocked`. Missing fallback or exclusions and advice failures warn and continue. Match `checkId` against `~/.muse-relay/logs/decision-checks.jsonl`. [Checks, limits and remediation](./docs/decision-advice.md)
 
-Generation sends both fields to Gemini through `~/.local/bin/gemini-api`. The CLI opens no listener. It saves records locally and explicitly reports template fallback when generation fails. A damaged entry triggers a warning in `list` and leaves other records accessible.
+Before dispatch, Shiro passes the request summary and chosen plan to a standalone Node.js CLI. Run `bin/decision-api --stdin < examples/decision-request.json` from the checkout or use the installed `decision-api` command. Review the returned todos before handing them to a selected lane via `t3-dispatch`. [Usage and history](./USAGE.md#decision-api-before-dispatch)
+
+With an eligible classification and explicit permission, generation outside SSH sends both fields to Gemini through `~/.local/bin/gemini-api`. The CLI opens no listener. It saves permitted records locally and explicitly reports template fallback when generation fails. A damaged entry triggers a warning in `list` and leaves other records accessible.
 
 ## Daily Operations
 

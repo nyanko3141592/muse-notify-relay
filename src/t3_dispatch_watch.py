@@ -27,6 +27,7 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from dispatch_gate import preflight
 from notify_relay import (  # noqa: E402
     NotifyRelayController,
     _ID_RE,
@@ -198,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             p.add_argument("--thread-id", required=True, help="Existing T3 threadId (e.g. mcp:...)")
             p.add_argument("--work-dir", default="", help="Working directory for PROGRESS.md/artifact check")
+        p.add_argument("--advice-json", default="{}", help="Local classification and brief metadata (never sent to T3)")
         p.add_argument("--prompt", default="", help="Prompt text to send to the lane (or '-' to read stdin)")
         p.add_argument("--prompt-file", default="", help="Read prompt text from UTF-8 file")
         p.add_argument("--provider", default="", help="Expected providerInstanceId (e.g. claudeAgent, codex, antigravity)")
@@ -304,6 +306,12 @@ def main(argv: list[str] | None = None) -> int:
         # `t3 thread send` does not take --provider/--model; those are kept as expected ledger metadata.
         cmd = [t3, "thread", "send", args.thread_id, prompt_text, "--json"]
 
+    check = preflight(args, work_dir, prompt_text, cfg["logsDir"], default_t3_show_runner)
+    args.check_id = check["checkId"]
+    if check["blocks"]:
+        print(json.dumps({"ok": False, "error": "decision_blocked", "checkId": args.check_id, "blocks": check["blocks"]}))
+        return 1
+
     # A watcher must not adopt a newly sent run before explicit registration.
     with ctrl.ledger.locked(purpose="dispatch"):
         return dispatch_and_register(ctrl, args, cmd, task_id, origin_session_id, work_dir)
@@ -388,6 +396,7 @@ def dispatch_and_register(ctrl, args, cmd, task_id, origin_session_id, work_dir)
                 "revision": args.revision,
                 "supersededRunId": reg.get("supersededRunId"),
                 "watcherPid": watcher_pid,
+                "checkId": args.check_id,
                 "ledgerPath": str(ctrl.ledger.path),
             },
             ensure_ascii=False,

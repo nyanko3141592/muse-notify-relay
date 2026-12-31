@@ -1,0 +1,31 @@
+{
+  "version": "2026-12-31.1",
+  "mode": "advisory",
+  "classification": {
+    "personal": {"externalEligible": true},
+    "public": {"externalEligible": true},
+    "client": {"externalEligible": false},
+    "restricted": {"externalEligible": false},
+    "unknown": {"externalEligible": false}
+  },
+  "lanes": {
+    "Neon": {"provider": "antigravity", "model": "^gemini-4-neon$", "windowMinutes": 300, "quotaSource": null},
+    "Astra": {"provider": "codex", "model": "^gpt-6[.]3-astra$", "windowMinutes": 10080, "quotaSource": "codex", "maxAgeSeconds": 300},
+    "DeepSeekGo": {"provider": "opencode-go", "model": "^(opencode-go/)?deepseek[-/]", "classification": "personal", "validThrough": "2027-01-11", "quotaSource": null, "maxItems": 150, "requires": ["compressedBrief", "progress"]}
+  },
+  "forbiddenProviders": ["deepseek"],
+  "roles": {
+    "general": ["Neon"],
+    "pm": ["Neon"],
+    "implementation": ["Neon", "DeepSeekGo"],
+    "oneShot": ["Astra", "Neon", "DeepSeekGo"],
+    "visual": ["Astra", "Neon"],
+    "generation": ["Neon", "Astra"]
+  },
+  "exceptions": [
+    {"project": "moomoo-bot", "aliases": ["moomoo Bot"], "chain": ["Astra", "DeepSeekGo"], "exhausted": "no_dispatch"}
+  ],
+  "required": ["origin", "request", "decision", "prohibitions", "acceptanceCriteria", "evidence", "fallback"],
+  "irreversible": "公開|削除|送信|送付|購入|契約変更|課金|本番反映|\\b(purchase|buy|push|publish|delete|deploy|send|drop)\\b",
+  "attempts": {"failedToStart": "exclude", "unknown": "reconcile", "running": "reconcile", "partial": "inspect_changes"}
+}

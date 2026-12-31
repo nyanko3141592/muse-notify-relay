@@ -25,6 +25,7 @@ Usage:
     [--task-id <id>] \
     [--provider <providerInstanceId>] \
     [--model <model>] \
+    [--advice-json <local-metadata-json>] \
     [--option <id=value> ...] \
     [--title <title>] \
     [--worktree <ref>] [--branch <name>] \
@@ -42,6 +43,7 @@ Usage:
     [--task-id <id>] \
     [--provider <providerInstanceId>] \
     [--model <model>] \
+    [--advice-json <local-metadata-json>] \
     [--revision <rev>] \
     [--max-sec <sec>] [--no-watch]
 

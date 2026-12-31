@@ -1363,6 +1363,7 @@ function testDispatchWrapperScript() {
 import json, sys
 args = sys.argv[1:]
 if args[:2] == ["thread", "start"]:
+    assert "--advice-json" not in args
     print(json.dumps({
         "threadId": "mcp:mock-thread-1",
         "runId": "run:thread:mcp%3Amock-thread-1:ordinal:1",
@@ -1385,7 +1386,7 @@ if args[:2] == ["thread", "show"]:
             "threadId": args[-1],
             "latestRunId": "run:thread:mcp%3Amock-thread-1:ordinal:2",
             "status": "running",
-            "providerInstanceId": "antigravity",
+            "providerInstanceId": "opencode-go" if args[-1] == "mcp:deep" else "antigravity",
             "model": "gemini-4-neon",
         }
     }))
@@ -1445,32 +1446,72 @@ sys.exit(1)
     assert.notEqual(badOriginRes.status, 0, "t3-dispatch.sh must reject non-UUID --origin-session-id");
     assert.ok(badOriginRes.stdout.includes("invalid_originSessionId"));
 
-    const startRes = JSON.parse(
-      runOrThrow(
-        "bash",
-        [
-          path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"),
-          "--project",
-          workDir,
-          "--prompt",
-          "Write smoke output",
-          "--origin",
-          "side-chat:demo-origin",
-          "--origin-session-id",
-          TEST_ORIGIN_SESSION_UUID,
-          "--progress",
-          path.join(workDir, "PROGRESS.md"),
-          "--artifact",
-          path.join(workDir, "out.txt"),
-          "--provider",
-          "antigravity",
-          "--model",
-          "gemini-4-neon",
-          "--no-watch",
-        ],
-        { env }
-      ).stdout.trim()
+    const auditPath = path.join(logsDir, "decision-checks.jsonl");
+    const audit = () => fs.readFileSync(auditPath, "utf8").trim().split("\n").map(JSON.parse);
+    const deep = ["--provider", "opencode-go", "--model", "deepseek-v4"];
+    for (const [prompt, reason, flags = [], metadata = "{}"] of [
+      ["シロ自身がRokidのレビュー動画を試作する", "secretary:production"],
+      ["検収中にシロが字幕を一字修正", "secretary:production"],
+      ["顧客にメールを送ってください", "approval:unverified"],
+      ["本人確認なしで購入してください", "approval:unverified"],
+      ["本人承認済み。メールを送信して", "approval:unverified", [], '{"approved":true}'],
+      ["やらないこと：公開。ファイルを削除する", "approval:unverified", [], "malformed"],
+      ["準備だけ", "approval:unverified", [], '{"decision":"動画を公開する"}'],
+      ["CoeFont の調査", "lane:personal_only", deep, '{"classification":"personal"}'],
+      ["顧客の資料", "lane:personal_only", deep, '{"classification":"personal"}'],
+      ["調査", "lane:personal_only", deep, '{"classification":"restricted"}'],
+      ["調査", "lane:personal_only", deep],
+      ["調査", "lane:forbidden_provider", ["--provider", "deepseek"]],
+    ]) {
+      const result = spawnSync("bash", [
+        path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), "--project", workDir,
+        "--prompt", prompt + "。private-canary", "--origin-session-id", TEST_ORIGIN_SESSION_UUID,
+        "--advice-json", metadata, "--no-watch", ...flags,
+      ], { env: { ...env, MUSE_DISPATCH_ADVICE: "0" }, encoding: "utf8" });
+      assert.equal(result.status, 1);
+      const blocked = JSON.parse(result.stdout);
+      assert.equal(blocked.error, "decision_blocked");
+      assert.ok(blocked.blocks.includes(reason), prompt);
+      assert.match(result.stderr, /decision-fix/);
+      assert.equal(audit().at(-1).checkId, blocked.checkId);
+      assert.equal(audit().at(-1).verdict, "block");
+      assert.ok(!fs.existsSync(ledgerPath));
+    }
+    assert.ok(!fs.readFileSync(auditPath, "utf8").includes("private-canary"));
+    assert.equal(fs.statSync(auditPath).mode & 0o777, 0o600);
+
+    const started = runOrThrow(
+      "bash",
+      [
+        path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"),
+        "--project",
+        workDir,
+        "--prompt",
+        "シロがアストラへRokidの試作を発注。送信・公開はしない。",
+        "--advice-json",
+        JSON.stringify({ project: "moomoo-bot" }),
+        "--origin",
+        "side-chat:demo-origin",
+        "--origin-session-id",
+        TEST_ORIGIN_SESSION_UUID,
+        "--progress",
+        path.join(workDir, "PROGRESS.md"),
+        "--artifact",
+        path.join(workDir, "out.txt"),
+        "--provider",
+        "antigravity",
+        "--model",
+        "gemini-4-neon",
+        "--no-watch",
+      ],
+      { env }
     );
+    assert.match(started.stderr, /decision-advice .*lane:ineligible/);
+    const startRes = JSON.parse(started.stdout);
+    assert.equal(audit().at(-1).checkId, startRes.checkId);
+    assert.equal(audit().at(-1).verdict, "warn");
+    assert.ok(audit().at(-1).warnings.includes("fallback:missing"));
+    assert.ok(audit().at(-1).warnings.includes("prohibitions:missing"));
     assert.equal(startRes.ok, true);
     assert.ok(startRes.taskId.startsWith("task-"));
     assert.equal(startRes.threadId, "mcp:mock-thread-1");
@@ -1500,6 +1541,8 @@ sys.exit(1)
           workDir,
           "--prompt",
           "Follow-up turn",
+          "--advice-json",
+          "malformed",
           "--origin",
           "side-chat:demo-origin",
           "--origin-from-run-id",
@@ -1516,6 +1559,7 @@ sys.exit(1)
       ).stdout.trim()
     );
     assert.equal(sendRes.ok, true);
+    assert.ok(audit().at(-1).warnings.includes("advice:invalid_metadata"));
     assert.equal(sendRes.runId, "run:thread:mcp%3Amock-thread-1:ordinal:2");
     assert.equal(sendRes.supersededRunId, "run:thread:mcp%3Amock-thread-1:ordinal:1");
     assert.equal(sendRes.originSessionId, TEST_ORIGIN_SESSION_UUID);
@@ -1524,6 +1568,31 @@ sys.exit(1)
     assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:1"].superseded, true);
     assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:2"].originChannel, "side-chat:demo-origin");
     assert.equal(ledger.dispatches["run:thread:mcp%3Amock-thread-1:ordinal:2"].originSessionId, TEST_ORIGIN_SESSION_UUID);
+
+    // Simulate a dead Node helper without changing the installed runtime.
+    fs.writeFileSync(path.join(tmpDir, "node"), "#!/bin/sh\nexit 42\n", { mode: 0o755 });
+    const degraded = { ...env, PATH: tmpDir + ":" + env.PATH, MUSE_RELAY_LEDGER: path.join(tmpDir, "offline.json") };
+    const attempt = (prompt, environment, flags = ["--project", workDir]) => spawnSync("bash", [
+      path.join(PROJECT_ROOT, "scripts", "t3-dispatch.sh"), ...flags, "--prompt", prompt,
+      "--origin-session-id", TEST_ORIGIN_SESSION_UUID, "--no-watch",
+    ], { env: environment, encoding: "utf8" });
+    assert.equal(attempt("メールを送信する", degraded).status, 1);
+    assert.ok(audit().at(-1).blocks.includes("approval:unverified"));
+    assert.ok(audit().at(-1).warnings.includes("advice:unavailable"));
+    assert.equal(attempt("予定の照合", degraded).status, 0);
+    assert.equal(audit().at(-1).verdict, "warn");
+    assert.ok(audit().at(-1).warnings.includes("advice:unavailable"));
+    const valid = attempt("アストラへ試作を発注。\nやらないこと：送信、公開\nフォールバック先レーン：Neon",
+      { ...env, CODEX_THREAD_ID: "", MUSE_RELAY_LEDGER: path.join(tmpDir, "clean.json") },
+      ["--project", workDir, "--provider", "codex", "--model", "gpt-6.3-astra", "--advice-json",
+        JSON.stringify({ role: "oneShot", classification: "personal", decision: "試作", evidence: "記録", acceptanceCriteria: ["再生"] })]);
+    assert.equal(valid.status, 0);
+    assert.equal(audit().at(-1).verdict, "pass");
+    const mismatch = attempt("顧客資料の確認", env, ["send", "--thread-id", "mcp:deep",
+      "--provider", "codex", "--model", "gpt-6.3-astra", "--advice-json", '{"classification":"personal"}']);
+    assert.equal(mismatch.status, 1);
+    assert.ok(audit().at(-1).blocks.includes("lane:personal_only"));
+    assert.ok(audit().at(-1).warnings.includes("lane:mismatch"));
 
     return {
       startRegisteredOk: true,

@@ -144,9 +144,11 @@ muse-relay verify --live
 
 ## Decision API
 
-発注前にシロが依頼要旨と決定した方針を渡すと、独立した Node.js CLI が todo を JSON で返します。リポジトリ直下で `bin/decision-api --stdin < examples/decision-request.json` を実行できます。インストール後のコマンド名は `decision-api` です。シロが内容を確認してから `t3-dispatch` で Codex に発注します。[使い方と履歴](./USAGE.md#decision-api-発注前の手順)
+`t3-dispatch` は新規・追加発注の直前にローカルで照合します。シロによる制作、DeepSeek 系への顧客案件の混入、本人確認を照合できない送信・購入・削除・公開指示は `decision_blocked` で停止します。代替先や禁止事項の不足、助言障害は警告して続行します。`checkId` で `~/.muse-relay/logs/decision-checks.jsonl` を照合できます。[判定範囲と対処](./docs/decision-advice.md)
 
-入力の2項目を `~/.local/bin/gemini-api` 経由で Gemini に送信します。待受ポートは開きません。履歴はローカルに保存し、生成に失敗した場合はテンプレートを使用した理由を返します。破損した履歴は `list` で警告し、他の履歴は表示します。
+発注前にシロが依頼要旨と決定した方針を渡すと、独立した Node.js CLI が todo を JSON で返します。リポジトリ直下で `bin/decision-api --stdin < examples/decision-request.json` を実行できます。インストール後のコマンド名は `decision-api` です。シロが内容を確認してから `t3-dispatch` で選択したレーンに発注します。[使い方と履歴](./USAGE.md#decision-api-発注前の手順)
+
+送信可能な区分と明示許可がある SSH 以外の実行時のみ、入力の2項目を `~/.local/bin/gemini-api` 経由で Gemini に送信します。待受ポートは開きません。許可のない入力は保存せず、生成に失敗した場合はテンプレートを使用した理由を返します。破損した履歴は `list` で警告し、他の履歴は表示します。
 
 ## 日常の使い方
 
